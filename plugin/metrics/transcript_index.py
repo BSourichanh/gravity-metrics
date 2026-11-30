@@ -190,6 +190,7 @@ _ECOSYSTEM_DOC_PATH_RE = re.compile(
     r"(?:^|/)(?:(?:docs|audits)/|(?:ECOSYSTEM|ROADMAP|CHANGELOG)\.md$)",
     re.IGNORECASE,
 )
+_TASK_DOC_PATH_RE = re.compile(r"(?:^|/)tasks/", re.IGNORECASE)
 
 
 def _is_excluded_edit_doc_path(raw_path: str) -> bool:
@@ -199,6 +200,11 @@ def _is_excluded_edit_doc_path(raw_path: str) -> bool:
     if _is_atelier_doc_path(raw_path):
         return True
     return bool(_ECOSYSTEM_DOC_PATH_RE.search(raw_path.replace("\\", "/").strip()))
+
+
+def _is_task_doc_path(raw_path: str) -> bool:
+    """Retourne True si le chemin pointe vers `tasks/` (signal de Planification)."""
+    return bool(raw_path and _TASK_DOC_PATH_RE.search(raw_path.replace("\\", "/").strip()))
 _WORK_TOOL_NAMES = _DIRECT_EDIT_TOOL_NAMES | frozenset({"run_workflow", "invoke_subagent", "swarm"})
 _VERIF_CMD_TOKENS = ("git push", "validate.py", "unittest", "pytest", "audit_ecosystem.py", "ecosystem_install.py")
 _CLEAN_TERMINAL_TOOLS = frozenset({"finish", "post_message", "swarm_wait"})
@@ -298,7 +304,7 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
 
                 tool_names: List[str] = []
                 has_push_or_verif = has_cli_record_or_archive = has_swarm_or_subagent_tool = False
-                has_direct_edit_tool = has_work_activity = False
+                has_direct_edit_tool = has_work_activity = has_plan_signal = False
                 if step_type == "PLANNER_RESPONSE":
                     for tc in obj.get("tool_calls") or []:
                         if not isinstance(tc, dict):
@@ -306,6 +312,8 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                         tname = str(tc.get("name") or "").strip()
                         if tname:
                             tool_names.append(tname)
+                            if tname.lower() == "exit_plan_mode":
+                                has_plan_signal = True
                             if tname in _WORK_TOOL_NAMES:
                                 has_work_activity = True
                             if tname in ("swarm", "invoke_subagent"):
@@ -318,6 +326,8 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                                 ).strip()
                                 if not _is_excluded_edit_doc_path(tpath_arg):
                                     has_direct_edit_tool = True
+                                if _is_task_doc_path(tpath_arg):
+                                    has_plan_signal = True
                         if tname.lower() in ("run_command", "execute_command", "bash", "shell"):
                             cmd_raw = _extract_shell_command_str(tc)
                             cmd_str = cmd_raw.lower()
@@ -325,6 +335,8 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                                 has_push_or_verif = True
                             if "cli.py" in cmd_str and any(_segment_is_cli_record_or_archive(seg) for seg in _split_shell_segments(cmd_raw)):
                                 has_cli_record_or_archive = True
+                            if "waves.py" in cmd_str:
+                                has_plan_signal = True
 
                 entries.append(
                     {
@@ -348,6 +360,7 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                         "has_swarm_or_subagent_tool": has_swarm_or_subagent_tool,
                         "has_direct_edit_tool": has_direct_edit_tool,
                         "has_work_activity": has_work_activity,
+                        "has_plan_signal": has_plan_signal,
                         "tool_names": tool_names,
                         "clean_prompt": clean_prompt,
                     }

@@ -251,24 +251,38 @@ def _analyze_milestones_window(
     has_swarm = any(e.get("is_swarm") or "swarm" in (e.get("tool_names") or []) for e in win_entries)
     has_wf = bool(wf_agents) or any("run_workflow" in (e.get("tool_names") or []) for e in win_entries)
     has_direct_edit = any(e.get("has_direct_edit_tool") for e in win_entries)
-    is_4_phases = has_bridge or has_architect or has_swarm or bool(prod_subagents) or bool(plan_agents) or has_wf
+    strong_plan_entry_steps = [
+        int(e["step_index"])
+        for e in win_entries
+        if isinstance(e.get("step_index"), int)
+        and (
+            bool(e.get("has_plan_signal"))
+            or (e.get("is_user") and bool(_PLAN_PROMPT_RE.match(str(e.get("clean_prompt") or ""))))
+        )
+    ]
+    is_4_phases = (
+        has_bridge or has_architect or has_swarm
+        or bool(prod_subagents) or bool(plan_agents) or has_wf or bool(strong_plan_entry_steps)
+    )
 
     plan_child_steps = [
         int(a["spawn_step_index"])
         for a in plan_agents
         if isinstance(a.get("spawn_step_index"), int)
     ]
-    plan_entry_steps = [
-        int(e["step_index"])
-        for e in win_entries
-        if isinstance(e.get("step_index"), int)
-        and (
-            "update_steps" in (e.get("tool_names") or [])
-            or (e.get("is_user") and bool(_PLAN_PROMPT_RE.match(str(e.get("clean_prompt") or ""))))
-        )
-    ]
-    all_plan_steps = plan_child_steps + plan_entry_steps
-    first_plan_step = min(all_plan_steps) if all_plan_steps else None
+    strong_plan_steps = plan_child_steps + strong_plan_entry_steps
+    if strong_plan_steps:
+        first_plan_step = min(strong_plan_steps)
+    elif plan_agents:
+        first_plan_step = None
+    else:
+        update_plan_steps = [
+            int(e["step_index"])
+            for e in win_entries
+            if isinstance(e.get("step_index"), int)
+            and "update_steps" in (e.get("tool_names") or [])
+        ]
+        first_plan_step = min(update_plan_steps) if update_plan_steps else None
     has_plan_activity = bool(plan_agents) or first_plan_step is not None
 
     link_steps = [int(lnk["spawn_step_index"]) for lnk in root_links if isinstance(lnk.get("spawn_step_index"), int)]
@@ -722,14 +736,11 @@ def list_pending_sessions(
                 str(base / s["conversation_id"] / ".system_generated" / "logs" / "transcript.jsonl"), win,
             )
         ]
-        is_auto_or_uncaptured = cap_entry is None or (
-            isinstance(cap_entry, dict) and cap_entry.get("source") == "architect_auto"
-        )
         if (
             not include_noise
             and not wf_children
             and not any(_is_prod_subagent(s) for s in active_subagents)
-            and is_auto_or_uncaptured
+            and cap_entry is None
             and not has_work_activity
         ):
             continue

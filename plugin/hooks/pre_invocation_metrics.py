@@ -50,6 +50,34 @@ _LABEL_STOPWORDS = frozenset(
 )
 
 
+def _record_session_meta_safe(
+    cid: str,
+    ws_root: Optional[Path],
+    project: str,
+    store_dir: Path,
+) -> None:
+    """Enregistre la provenance workspace dans `session_meta.json` sans bloquer le hook."""
+    if not cid or (ws_root is None and not project):
+        return
+    cwd_str = ""
+    if ws_root is not None:
+        try:
+            cwd_str = str(ws_root.resolve())
+        except OSError:
+            cwd_str = str(ws_root)
+    try:
+        from metrics.lifecycle import record_session_meta
+
+        record_session_meta(
+            cid,
+            cwd=cwd_str,
+            project=project or (ws_root.name if ws_root is not None else ""),
+            store_dir=store_dir,
+        )
+    except Exception:
+        pass
+
+
 def _resolve_gravity_home() -> Path:
     env_home = os.environ.get("GRAVITY_HOME", "").strip()
     if env_home:
@@ -254,6 +282,7 @@ def _run_metrics_command(
             store_dir=store_dir,
             overwrite=True,
         )
+        _record_session_meta_safe(cid, ws_root, project, store_dir)
         lbl_part = f" (`{cap['label']}`)" if cap.get("label") else ""
         proj_part = f" · projet `{cap['project']}`" if cap.get("project") else ""
         md_out = (
@@ -627,6 +656,7 @@ def _maybe_auto_start_policy_capture(payload: Dict[str, Any], cleaned: str) -> N
             store_dir=store_dir,
             overwrite=False,
         )
+        _record_session_meta_safe(cid, ws_root, project, store_dir)
     except Exception:
         pass
 
