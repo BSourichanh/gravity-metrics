@@ -111,7 +111,7 @@ def discover_audit_roots(
     include_cwd: bool = True,
 ) -> List[Dict[str, Any]]:
     """Découvre les dossiers `audits/agents/` en lecture seule selon la priorité Gravity."""
-    candidates: List[Tuple[str, Path, str, bool]] = []
+    candidates: List[Tuple[str, Optional[Path], Path, str, bool]] = []
 
     if audits_dir is not None:
         if isinstance(audits_dir, (str, Path)):
@@ -119,35 +119,40 @@ def discover_audit_roots(
         else:
             raw_list = [Path(p).expanduser() for p in audits_dir]
         for p in raw_list:
-            candidates.append(("", p, "explicit", True))
+            candidates.append(("", None, p, "explicit", True))
     else:
         env_audits = os.environ.get("GRAVITY_AUDITS_DIR", "").strip()
         if env_audits:
             for p in _split_env_dirs(env_audits):
-                candidates.append(("", p, "env", True))
+                candidates.append(("", None, p, "env", True))
         else:
             if workspace_dirs:
                 for ws in workspace_dirs:
                     ws_path = Path(ws).expanduser()
                     candidates.append(
-                        (_workspace_label(ws_path), ws_path / "audits" / "agents", "workspace", False)
+                        (_workspace_label(ws_path), ws_path, ws_path / "audits" / "agents", "workspace", False)
                     )
             if include_cwd:
                 cwd = Path.cwd()
                 candidates.append(
-                    (_workspace_label(cwd), cwd / "audits" / "agents", "workspace", False)
+                    (_workspace_label(cwd), cwd, cwd / "audits" / "agents", "workspace", False)
                 )
 
     roots: List[Dict[str, Any]] = []
     seen_paths: Set[str] = set()
     used_ids: Set[str] = set()
 
-    for ws_label_hint, root_path, source, is_direct in candidates:
+    for ws_label_hint, ws_base, root_path, source, is_direct in candidates:
         try:
             abs_path = Path(os.path.abspath(str(root_path)))
             if _is_audits_code_dir(abs_path, is_direct=is_direct):
                 continue
-            if _path_safety.is_symlink_or_junction(root_path) or not root_path.is_dir():
+            if ws_base is not None:
+                try:
+                    _path_safety.ensure_no_symlink_or_junction_under(ws_base, abs_path)
+                except ValueError:
+                    continue
+            if _path_safety.is_symlink_or_junction(root_path) or _path_safety.is_symlink_or_junction(abs_path) or not root_path.is_dir():
                 continue
             resolved = root_path.resolve()
             if _is_audits_code_dir(resolved, is_direct=is_direct):

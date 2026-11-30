@@ -392,6 +392,75 @@ class TestStopAutoRecordAndAnalytics(unittest.TestCase):
             self.assertIn(cid2, links_map)
             self.assertEqual(links_map[cid1][0]["title"], "Audit A")
 
+    def test_stop_rejects_pre_prod_validation_and_nonzero_validation_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "store"
+            brain = root / "brain"
+            hist_path = store / "data" / "history.jsonl"
+
+            # 1) Validation command BEFORE last_prod_step -> must NOT seal prematurely
+            cid1 = "st050001-1111-4111-8111-111111111111"
+            t1 = _write_transcript(
+                brain / cid1,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-30T10:00:00Z", "content": "/gravity-architect spec"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:00:05Z", "model": "gemini-4-neon", "input_tokens": 500, "output_tokens": 50, "tool_calls": [{"name": "run_command", "arguments": {"CommandLine": "python3 plugin/scripts/validate.py --strict"}}]},
+                    {"step_index": 2, "type": "GENERIC", "status": "DONE", "created_at": "2026-11-30T10:00:08Z", "content": "Command exited with code 0"},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:00:15Z", "model": "gemini-4-neon", "input_tokens": 1_000, "output_tokens": 100, "tool_calls": [{"name": "edit_file", "arguments": {"Path": "plugin/a.py"}}]},
+                ],
+            )
+            start_active_capture(cid1, start_step=0, label="pre-prod-val", store_dir=store)
+            proc1 = _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid1, "transcriptPath": str(t1)}), store, brain)
+            self.assertEqual(proc1.returncode, 0)
+            self.assertEqual(load_history(hist_path), [])
+            self.assertIn(cid1, load_active_captures(store))
+
+            # 2) Post-prod validation returning exit code != 0 -> must NOT seal
+            cid2 = "st050002-1111-4111-8111-111111111111"
+            t2 = _write_transcript(
+                brain / cid2,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-30T10:01:00Z", "content": "/gravity-architect spec"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:01:05Z", "model": "gemini-4-neon", "input_tokens": 1_000, "output_tokens": 100, "tool_calls": [{"name": "edit_file", "arguments": {"Path": "plugin/b.py"}}]},
+                    {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:01:10Z", "model": "gemini-4-neon", "input_tokens": 500, "output_tokens": 50, "tool_calls": [{"name": "run_command", "arguments": {"CommandLine": "python3 plugin/scripts/validate.py --strict"}}]},
+                    {"step_index": 3, "type": "GENERIC", "status": "DONE", "created_at": "2026-11-30T10:01:12Z", "content": "Command exited with code 1\nCommand output:\nFAIL"},
+                ],
+            )
+            start_active_capture(cid2, start_step=0, label="fail-val", store_dir=store)
+            proc2 = _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid2, "transcriptPath": str(t2)}), store, brain)
+            self.assertEqual(proc2.returncode, 0)
+            self.assertEqual(load_history(hist_path), [])
+            self.assertIn(cid2, load_active_captures(store))
+
+            # 3) sync_tracking.py --ack-editorial without exit 0 -> NOT sealed; with Command exited with code 0 -> sealed
+            cid3 = "st050003-1111-4111-8111-111111111111"
+            t3 = _write_transcript(
+                brain / cid3,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-30T10:02:00Z", "content": "/gravity-architect spec"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:02:05Z", "model": "gemini-4-neon", "input_tokens": 1_000, "output_tokens": 100, "tool_calls": [{"name": "edit_file", "arguments": {"Path": "plugin/c.py"}}]},
+                    {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:02:10Z", "model": "gemini-4-neon", "input_tokens": 500, "output_tokens": 50, "tool_calls": [{"name": "run_command", "arguments": {"CommandLine": "python3 scripts/sync_tracking.py --ack-editorial"}}]},
+                ],
+            )
+            start_active_capture(cid3, start_step=0, label="ack-val", store_dir=store)
+            _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid3, "transcriptPath": str(t3)}), store, brain)
+            self.assertEqual(load_history(hist_path), [])
+
+            _write_transcript(
+                brain / cid3,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-30T10:02:00Z", "content": "/gravity-architect spec"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:02:05Z", "model": "gemini-4-neon", "input_tokens": 1_000, "output_tokens": 100, "tool_calls": [{"name": "edit_file", "arguments": {"Path": "plugin/c.py"}}]},
+                    {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:02:10Z", "model": "gemini-4-neon", "input_tokens": 500, "output_tokens": 50, "tool_calls": [{"name": "run_command", "arguments": {"CommandLine": "python3 scripts/sync_tracking.py --ack-editorial"}}]},
+                    {"step_index": 3, "type": "GENERIC", "status": "DONE", "created_at": "2026-11-30T10:02:12Z", "content": "Command exited with code 0"},
+                ],
+            )
+            _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid3, "transcriptPath": str(t3)}), store, brain)
+            recs = load_history(hist_path)
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]["label"], "ack-val")
+
 
 if __name__ == "__main__":
     unittest.main()

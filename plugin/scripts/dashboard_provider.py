@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fournisseur SPI-1 pour Gravity Dashboard (vues metrics/session-detail/audit-detail & actions, 100 % stdlib)."""
 
+from __future__ import annotations
+
 import argparse
 from collections import Counter, defaultdict
 import hashlib
@@ -22,21 +24,17 @@ _path_safety = importlib.import_module("_shared.path_safety")
 _tr_reader = importlib.import_module("_shared.transcript_reader")
 
 from metrics import (  # noqa: E402
-    apply_remove, archive_conversation, build_audit_links_by_session,
-    build_recorded_index, default_brain_dir, discover_audit_roots, ignore_session,
-    list_audits_bundle, list_pending_sessions, load_active_captures,
-    load_ignored_sessions, load_session_meta, read_audit,
-    resolve_conversation_id_in_brain, resolve_store_paths, slugify_label,
-    unignore_session, update_session_metadata,
+    apply_remove, archive_conversation, build_audit_links_by_session, build_recorded_index,
+    default_brain_dir, discover_audit_roots, ignore_session, list_audits_bundle, list_pending_sessions,
+    load_active_captures, load_ignored_sessions, load_session_meta, read_audit,
+    resolve_conversation_id_in_brain, resolve_store_paths, slugify_label, unignore_session, update_session_metadata,
 )
 from metrics.pricing import build_analytics, extract_record_tokens, safe_int  # noqa: E402
 
 DEFAULT_LIMIT, MAX_LIMIT, MAX_PAYLOAD_BYTES, MAX_AGENTS_IN_DETAIL = 100, 500, 450_000, 200
 _HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,}(?:-[0-9a-fA-F]{0,4}){0,4}$")
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_TRAJECTORY_KEYS = frozenset(
-    {"trajectory", "raw_trajectory", "steps", "transcript", "raw_transcript", "messages", "events_raw"}
-)
+_TRAJECTORY_KEYS = frozenset({"trajectory", "raw_trajectory", "steps", "transcript", "raw_transcript", "messages", "events_raw"})
 
 
 def _clamp_limit(limit: Any) -> int:
@@ -143,41 +141,99 @@ def _canonical_projects_map(records: Sequence[Dict[str, Any]]) -> Dict[str, str]
     return {cf: min(cnts.items(), key=lambda kv: (-kv[1], kv[0] != kv[0].lower(), kv[0]))[0] for cf, cnts in grouped.items()}
 
 
+def _resolve_ws_kind(rec: Dict[str, Any], name: str, *, allow_single_map: bool = False) -> str:
+    wk_map = rec.get("workspace_kinds")
+    if isinstance(wk_map, dict) and wk_map:
+        wk_cf = {str(k).strip().casefold(): str(v).strip().lower() for k, v in wk_map.items() if str(k).strip()}
+        if (k := wk_cf.get(name.casefold())) in ("atelier", "code"):
+            return k
+        if allow_single_map and len(wk_cf) == 1 and (only := next(iter(wk_cf.values()))) in ("atelier", "code"):
+            return only
+    if (rk := str(rec.get("workspace_kind") or "").strip().lower()) in ("atelier", "code"):
+        return rk
+    return "atelier" if name.lower().endswith("-studio") else "code"
+
+
 def _aggregate_by_project(records: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    proj_map = _canonical_projects_map(records)
-    buckets: Dict[str, Dict[str, Any]] = {}
-    tot_26 = tot_27 = 0.0
+    proj_map, buckets, tot_26, tot_27 = _canonical_projects_map(records), {}, 0.0, 0.0
     for rec in records:
         raw_p = str(rec.get("project") or "").strip()
         canon_p = proj_map.get(raw_p.casefold(), raw_p) if raw_p else "(sans projet)"
-        b = buckets.setdefault(canon_p.casefold(), {
-            "project": canon_p, "sessions": 0, "cost_usd": 0.0, "cost_2027_usd": 0.0,
-            "cache_sum": 0.0, "llm_calls": 0, "agents": 0, "wall_clock_s": 0.0,
-        })
+        b = buckets.setdefault(canon_p.casefold(), {"project": canon_p, "sessions": 0, "cost_usd": 0.0, "cost_2027_usd": 0.0, "cache_sum": 0.0, "llm_calls": 0, "agents": 0, "wall_clock_s": 0.0, "total_tokens": 0, "useful_tokens": 0, "workspace_kind": "code"})
         c26 = float(rec.get("cost_usd") or 0.0)
         c27 = float(rec["cost_2027_usd"]) if rec.get("cost_2027_usd") is not None else c26
+        _, _, r_tot, r_useful = extract_record_tokens(rec)
         b["sessions"] += 1
         b["cost_usd"] += c26
         b["cost_2027_usd"] += c27
         b["cache_sum"] += float(rec.get("cache_hit_rate_pct") or 0.0)
-        b["llm_calls"] += int(rec.get("llm_calls") or 0)
-        b["agents"] += int(rec.get("agents") or 0)
+        b["llm_calls"] += safe_int(rec.get("llm_calls"))
+        b["agents"] += safe_int(rec.get("agents"))
         b["wall_clock_s"] += float(rec.get("wall_clock_s") or 0.0)
+        b["total_tokens"] += r_tot
+        b["useful_tokens"] += r_useful
+        if _resolve_ws_kind(rec, canon_p, allow_single_map=True) == "atelier":
+            b["workspace_kind"] = "atelier"
         tot_26 += c26
         tot_27 += c27
     out = [
         {
-            "project": b["project"], "sessions": b["sessions"],
-            "cost_usd": round(b["cost_usd"], 6), "cost_2027_usd": round(b["cost_2027_usd"], 6),
+            "project": b["project"], "sessions": b["sessions"], "cost_usd": round(b["cost_usd"], 6), "cost_2027_usd": round(b["cost_2027_usd"], 6),
             "share_pct": round((b["cost_usd"] / tot_26) * 100.0, 2) if tot_26 > 0 else 0.0,
             "share_2027_pct": round((b["cost_2027_usd"] / tot_27) * 100.0, 2) if tot_27 > 0 else 0.0,
             "avg_cache_hit_rate_pct": round(b["cache_sum"] / b["sessions"], 2) if b["sessions"] else 0.0,
-            "llm_calls": b["llm_calls"], "agents": b["agents"],
-            "wall_clock_s": round(b["wall_clock_s"], 2), "bridge_sessions": 0,
+            "llm_calls": b["llm_calls"], "agents": b["agents"], "wall_clock_s": round(b["wall_clock_s"], 2), "bridge_sessions": 0,
+            "total_tokens": b["total_tokens"], "useful_tokens": b["useful_tokens"], "workspace_kind": b["workspace_kind"],
         }
         for b in buckets.values()
     ]
     out.sort(key=lambda item: (-item["cost_usd"], -item["sessions"], item["project"].casefold()))
+    return out
+
+
+def _aggregate_by_workspace(records: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    proj_map = _canonical_projects_map(records)
+    buckets: Dict[str, Dict[str, Any]] = {}
+    tot_useful = tot_cost = 0.0
+    for rec in records:
+        _, _, r_tot, r_useful = extract_record_tokens(rec)
+        r_cost, r_calls, r_agents = float(rec.get("cost_usd") or 0.0), safe_int(rec.get("llm_calls")), safe_int(rec.get("agents"))
+        ws_shares = rec.get("workspace_share_pct") if isinstance(rec.get("workspace_share_pct"), dict) else {}
+        ws_kinds = rec.get("workspace_kinds") if isinstance(rec.get("workspace_kinds"), dict) else {}
+        entries: List[Tuple[str, float]] = []
+        if ws_shares:
+            pos = [(str(k).strip(), max(0.0, float(v or 0.0))) for k, v in ws_shares.items() if str(k).strip()]
+            s_sum = sum(w for _, w in pos)
+            entries = [(k, (w / s_sum) if s_sum > 0 else (1.0 / len(pos))) for k, w in pos] if pos else []
+        elif ws_kinds:
+            keys = [str(k).strip() for k in ws_kinds if str(k).strip()]
+            entries = [(k, 1.0 / len(keys)) for k in keys] if keys else []
+        if not entries:
+            raw_p = str(rec.get("project") or "").strip()
+            entries = [(proj_map.get(raw_p.casefold(), raw_p) if raw_p else "(sans projet)", 1.0)]
+        for ws_name, ratio in entries:
+            b = buckets.setdefault(ws_name.casefold(), {"workspace": ws_name, "kind": "code", "sessions": 0, "total_tokens": 0, "useful_tokens": 0, "cost_usd": 0.0, "llm_calls": 0, "agents": 0})
+            u_part, t_part, c_part = round(r_useful * ratio), round(r_tot * ratio), r_cost * ratio
+            b["sessions"] += 1
+            b["total_tokens"] += t_part
+            b["useful_tokens"] += u_part
+            b["cost_usd"] += c_part
+            b["llm_calls"] += round(r_calls * ratio)
+            b["agents"] += round(r_agents * ratio)
+            if _resolve_ws_kind(rec, ws_name) == "atelier":
+                b["kind"] = "atelier"
+            tot_useful += u_part
+            tot_cost += c_part
+    out = [
+        {
+            "workspace": b["workspace"], "kind": b["kind"], "workspace_kind": b["kind"],
+            "sessions": b["sessions"], "total_tokens": b["total_tokens"], "useful_tokens": b["useful_tokens"],
+            "cost_usd": round(b["cost_usd"], 6), "llm_calls": b["llm_calls"], "agents": b["agents"],
+            "share_pct": round((b["useful_tokens"] / tot_useful) * 100.0, 2) if tot_useful > 0 else (round((b["cost_usd"] / tot_cost) * 100.0, 2) if tot_cost > 0 else 0.0),
+        }
+        for b in buckets.values()
+    ]
+    out.sort(key=lambda item: (-item["useful_tokens"], -item["cost_usd"], -item["sessions"], item["workspace"].casefold()))
     return out
 
 
@@ -188,6 +244,7 @@ def _compute_kpis(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     tok_tuples = [extract_record_tokens(r) for r in records]
     total_tokens = sum(t[2] for t in tok_tuples)
     useful_tokens = sum(t[3] for t in tok_tuples)
+    ctx_vals = [safe_int(r.get("max_context_tokens")) for r in records]
     return {
         "sessions_count": cnt,
         "archived_count": sum(1 for r in records if str(r.get("status") or "archived").strip().lower() == "archived"),
@@ -199,6 +256,9 @@ def _compute_kpis(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "useful_tokens": useful_tokens,
         "avg_tokens_per_session": round(total_tokens / cnt, 1) if cnt else 0.0,
         "avg_useful_tokens_per_session": round(useful_tokens / cnt, 1) if cnt else 0.0,
+        "max_context_tokens": max(ctx_vals, default=0),
+        "context_alerts_count": sum(1 for v in ctx_vals if v > 128_000),
+        "context_critical_count": sum(1 for v in ctx_vals if v > 200_000),
         "total_llm_calls": sum(safe_int(r.get("llm_calls")) for r in records),
         "bridge_sessions_count": 0, "bridge_children_total": 0,
     }
@@ -382,6 +442,7 @@ def get_metrics_view(
         "analytics": build_analytics(filtered),
         "projects": sorted(_canonical_projects_map(all_records).values(), key=lambda s: (s.casefold(), s)),
         "by_project": _aggregate_by_project(filtered),
+        "by_workspace": _aggregate_by_workspace(filtered),
         "records": list(reversed(filtered))[:eff_limit],
         "active_captures": active_captures, "pending_sessions": pending_sessions, "ignored_sessions": ignored_sessions,
         "audits": audits_bundle["audits"], "index_audit": audits_bundle["index_audit"],
@@ -464,14 +525,20 @@ def get_session_detail_view(target: str, *, m_home: Path) -> Dict[str, Any]:
         if _path_safety.is_within_root(reports_dir, md_cand := reports_dir / f"{slug}.md"):
             report_md_uri = _file_uri_if_exists(md_cand)
 
-    result = {
+    result: Dict[str, Any] = {
         "found": True, "source": source, "summary_only": source == "history_fallback",
-        "target": clean_target, "slug": slug,
+        "truncated": False, "target": clean_target, "slug": slug,
         "conversation_id": cid, "label": label, "report_md_uri": report_md_uri,
         "detail": detail_data, "record": rec, "warnings": warnings,
     }
-    if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) >= MAX_PAYLOAD_BYTES and isinstance(detail_data.get("agents"), list):
-        detail_data["agents"] = detail_data["agents"][:20]
+    _sz = lambda: len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+    if _sz() >= MAX_PAYLOAD_BYTES:
+        result["truncated"] = True
+        if isinstance(detail_data.get("agents"), list):
+            if len(detail_data["agents"]) > 20:
+                detail_data["agents"] = detail_data["agents"][:20]
+            while _sz() >= MAX_PAYLOAD_BYTES and detail_data["agents"]:
+                detail_data["agents"] = detail_data["agents"][: len(detail_data["agents"]) // 2]
     return result
 
 
@@ -482,7 +549,8 @@ def get_audit_detail_view(rel_path: str, *, m_home: Path, audits_dirs: Optional[
     except ValueError as exc:
         return {"found": False, "path": clean, "error": str(exc)}
     low = validated.lower()
-    if low == "code" or low.startswith("code/") or "/code/" in low or low.startswith("audits/code/"):
+    rel_low = low.split(":", 1)[1] if ":" in low else low
+    if rel_low == "code" or rel_low.startswith(("code/", "audits/code/")) or "/code/" in rel_low:
         return {"found": False, "path": validated, "error": "Access to audits/code/ is forbidden."}
     warnings: List[str] = []
     records = _load_history_ro(m_home / "data" / "history.jsonl", warnings)
@@ -558,28 +626,17 @@ def run_action(action: str, params: Dict[str, Any], *, m_home: Path, brain_dir: 
             cid = _resolve_cid_for_lifecycle(str(params.get("conversation_id") or target), brain_dir, m_home)
             return {"ok": True, "action": clean_act, "conversation_id": cid, "removed": unignore_session(cid, store_dir=store_dir), "message": f"Session '{cid[:8]}' restaurée."}
         if clean_act == "remove":
-            cid_param = str(params.get("conversation_id") or "").strip()
             removed_rec, remaining = apply_remove(
-                target,
-                store_dir=store_dir,
-                history_path=history_path,
-                conversation_id=cid_param,
-                purge_reports=bool(params.get("purge_reports", True)),
-                purge_state=True,
-                if_exists=True,
+                target, store_dir=store_dir, history_path=history_path,
+                conversation_id=str(params.get("conversation_id") or "").strip(),
+                purge_reports=bool(params.get("purge_reports", True)), purge_state=True, if_exists=True,
             )
             already_absent = bool(removed_rec.get("already_absent", False))
-            cleaned_sources = dict(removed_rec.get("cleaned_sources") or {})
             lbl = removed_rec.get("label") or target
             msg = f"Session '{lbl}' déjà absente." if already_absent else f"Session '{lbl}' supprimée."
             return {
-                "ok": True,
-                "action": clean_act,
-                "removed": removed_rec,
-                "remaining": remaining,
-                "already_absent": already_absent,
-                "cleaned_sources": cleaned_sources,
-                "message": msg,
+                "ok": True, "action": clean_act, "removed": removed_rec, "remaining": remaining,
+                "already_absent": already_absent, "cleaned_sources": dict(removed_rec.get("cleaned_sources") or {}), "message": msg,
             }
         raise ValueError(f"Unsupported action: {action!r}")
     except (FileNotFoundError, KeyError, ValueError, RuntimeError, TimeoutError) as exc:
@@ -626,44 +683,22 @@ def _validate_jsonl_ro(path: Path) -> Tuple[int, Optional[str]]:
 def get_health_view(*, m_home: Path, raw_m_home: Optional[Path] = None) -> Dict[str, Any]:
     """Inspecte la santé du stockage metrics en lecture seule stricte (zéro symlink, zéro écriture)."""
     history_path, metrics_md = m_home / "data" / "history.jsonl", m_home / "METRICS.md"
-    candidates = [raw_m_home] if raw_m_home is not None else []
-    candidates.extend((m_home, history_path.parent, history_path, metrics_md))
-    sym_hit = next((p for p in candidates if _path_safety.is_symlink_or_junction(p)), None)
-    if sym_hit is not None:
-        return {
-            "ok": True,
-            "status": "WARN",
-            "summary": "symlink refusé",
-            "warnings": [f"Module 'metrics' : {sym_hit} est un symlink ou une jonction (refusé en lecture seule)."],
-        }
+    candidates = ([raw_m_home] if raw_m_home is not None else []) + [m_home, history_path.parent, history_path, metrics_md]
+    if (sym_hit := next((p for p in candidates if _path_safety.is_symlink_or_junction(p)), None)) is not None:
+        return {"ok": True, "status": "WARN", "summary": "symlink refusé", "warnings": [f"Module 'metrics' : {sym_hit} est un symlink ou une jonction (refusé en lecture seule)."]}
     try:
         files_ok = history_path.is_file() and metrics_md.is_file()
     except OSError:
         files_ok = False
     if not files_ok:
-        return {
-            "ok": True,
-            "status": "WARN",
-            "summary": "history.jsonl/METRICS.md absent(s)",
-            "warnings": [
-                f"Module 'metrics' actif mais {history_path} ou {metrics_md} absent : "
-                "exécutez /gravity-metrics pour initialiser la télémétrie."
-            ],
-        }
+        return {"ok": True, "status": "WARN", "summary": "history.jsonl/METRICS.md absent(s)", "warnings": [f"Module 'metrics' actif mais {history_path} ou {metrics_md} absent : exécutez /gravity-metrics pour initialiser la télémétrie."]}
     sessions, jerr = _validate_jsonl_ro(history_path)
     if jerr:
-        return {
-            "ok": True,
-            "status": "WARN",
-            "summary": "history.jsonl invalide",
-            "warnings": [f"Module 'metrics' : {jerr}"],
-        }
+        return {"ok": True, "status": "WARN", "summary": "history.jsonl invalide", "warnings": [f"Module 'metrics' : {jerr}"]}
     return {"ok": True, "status": "OK", "summary": f"{sessions} session(s)", "warnings": []}
 
 
-def get_live_meta_view(
-    *, m_home: Path, since_signature: str = "", raw_m_home: Optional[Path] = None,
-) -> Dict[str, Any]:
+def get_live_meta_view(*, m_home: Path, since_signature: str = "", raw_m_home: Optional[Path] = None) -> Dict[str, Any]:
     """Retourne `active_captures`, `session_meta` (worktrees filtrés) et index léger `recorded_by_cid`/`recent_archived` en RO strict."""
     cap_path, meta_path, hist_path = m_home / "active_captures.json", m_home / "session_meta.json", m_home / "data" / "history.jsonl"
     sig = _short_digest([str(m_home), _stat_token(cap_path), _stat_token(meta_path), _stat_token(hist_path)])
@@ -671,23 +706,9 @@ def get_live_meta_view(
         return {"ok": True, "changed": False, "unchanged": True, "signature": sig}
 
     warnings: List[str] = []
-    sym_home = next(
-        (p for p in (raw_m_home, m_home) if p is not None and _path_safety.is_symlink_or_junction(p)),
-        None,
-    )
-    if sym_home is not None:
+    if (sym_home := next((p for p in (raw_m_home, m_home) if p is not None and _path_safety.is_symlink_or_junction(p)), None)) is not None:
         warnings.append(f"Refused symlink or junction: {sym_home.name}.")
-        return {
-            "ok": True,
-            "changed": True,
-            "unchanged": False,
-            "active_captures": {},
-            "session_meta": {},
-            "recorded_by_cid": {},
-            "recent_archived": [],
-            "signature": sig,
-            "warnings": warnings,
-        }
+        return {"ok": True, "changed": True, "unchanged": False, "active_captures": {}, "session_meta": {}, "recorded_by_cid": {}, "recent_archived": [], "signature": sig, "warnings": warnings}
 
     def _load_map_ro(path: Path, key: str) -> Dict[str, Dict[str, Any]]:
         if _path_safety.is_symlink_or_junction(path):
@@ -699,31 +720,15 @@ def get_live_meta_view(
         if warn:
             warnings.append(warn)
         bucket = raw.get(key) if isinstance(raw, dict) and isinstance(raw.get(key), dict) else {}
-        return {
-            str(k): dict(v)
-            for k, v in bucket.items()
-            if isinstance(k, str) and k.strip() and isinstance(v, dict)
-        }
+        return {str(k): dict(v) for k, v in bucket.items() if isinstance(k, str) and k.strip() and isinstance(v, dict)}
 
     active_captures = _load_map_ro(cap_path, "captures")
-    raw_sessions = _load_map_ro(meta_path, "sessions")
-    session_meta = {
-        cid: meta
-        for cid, meta in raw_sessions.items()
-        if not _tr_reader.is_worktree_path(str(meta.get("cwd") or ""))
-    }
-    history_records = _load_history_ro(hist_path, warnings)
-    recorded_by_cid, recent_archived = build_recorded_index(history_records)
+    session_meta = {cid: meta for cid, meta in _load_map_ro(meta_path, "sessions").items() if not _tr_reader.is_worktree_path(str(meta.get("cwd") or ""))}
+    recorded_by_cid, recent_archived = build_recorded_index(_load_history_ro(hist_path, warnings))
     return {
-        "ok": True,
-        "changed": True,
-        "unchanged": False,
-        "active_captures": active_captures,
-        "session_meta": session_meta,
-        "recorded_by_cid": recorded_by_cid,
-        "recent_archived": recent_archived,
-        "signature": sig,
-        "warnings": warnings,
+        "ok": True, "changed": True, "unchanged": False, "active_captures": active_captures,
+        "session_meta": session_meta, "recorded_by_cid": recorded_by_cid, "recent_archived": recent_archived,
+        "signature": sig, "warnings": warnings,
     }
 
 
@@ -743,7 +748,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     params, ctx = _read_request_payload(args.payload)
     raw_m_home = _raw_metrics_home(
         metrics_home=args.metrics_home or (str(ctx["metrics_home"]) if ctx.get("metrics_home") else None),
-        gravity_home=args.gravity_home,
+        gravity_home=args.gravity_home or (str(ctx["gravity_home"]) if ctx.get("gravity_home") else None),
     )
     m_home = raw_m_home.resolve()
     brain_dir = (

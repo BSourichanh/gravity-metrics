@@ -48,6 +48,9 @@ _LABEL_STOPWORDS = frozenset(
         "ou", "par", "pour", "sur", "the", "to", "un", "une",
     }
 )
+_POLICY_PREFIX_TOKENS = frozenset(
+    {"evo", "--no-verify", "quick", "standard", "deep", "unsafe", "slow", "fast"}
+)
 
 
 def _record_session_meta_safe(
@@ -583,19 +586,18 @@ def _match_capture_policy(cleaned: str) -> Optional[Tuple[str, str]]:
             if not args_text or args_text.startswith("/"):
                 continue
             effective_args = args_text
-            if policy["consultative_bypass"]:
-                while True:
-                    parts = effective_args.split(None, 1)
-                    if not parts:
-                        break
-                    if parts[0].strip().lower() in ("evo", "--no-verify"):
-                        effective_args = parts[1].strip() if len(parts) > 1 else ""
-                        continue
+            while True:
+                parts = effective_args.split(None, 1)
+                if not parts:
                     break
-                if not effective_args:
-                    return None
-                if effective_args.startswith("/"):
+                if parts[0].strip().lower() in _POLICY_PREFIX_TOKENS:
+                    effective_args = parts[1].strip() if len(parts) > 1 else ""
                     continue
+                break
+            if not effective_args:
+                return None
+            if effective_args.startswith("/"):
+                continue
             first_tok = effective_args.split(None, 1)[0].strip().lower()
             if first_tok in policy["exclude_subcommands"]:
                 return None

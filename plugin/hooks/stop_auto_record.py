@@ -4,6 +4,7 @@
 import importlib
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any, Dict, Optional
 
@@ -17,6 +18,21 @@ _tr_reader = importlib.import_module("_shared.transcript_reader")
 
 _ERROR_STOP_REASONS = ("error", "fail", "abort", "cancel", "interrupt")
 _VALIDATION_CMD_TOKENS = ("validate.py", "audit_ecosystem.py", "ecosystem_install.py")
+_SHELL_EXIT_HEADER_RE = re.compile(r"^(?:Command exited with code|Exit code)\s+(-?\d+)\b", re.MULTILINE | re.IGNORECASE)
+
+
+def _extract_shell_exit_code(content: Any) -> Optional[int]:
+    if not isinstance(content, str):
+        return None
+    nz = _tr_reader.extract_shell_nonzero_code(content)
+    if nz is not None:
+        return nz
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    header = normalized.split("\nCommand output:", 1)[0].split("\nShowing lines ", 1)[0]
+    if header.lstrip().startswith("Showing lines "):
+        return None
+    m = _SHELL_EXIT_HEADER_RE.search(header)
+    return int(m.group(1)) if m is not None else None
 
 
 def _resolve_transcript_path(
@@ -109,6 +125,7 @@ def _window_error_or_validation_state(
     last_planner_raw: Optional[Dict[str, Any]] = None
     last_generic_raw: Optional[Dict[str, Any]] = None
     explicit_validation_cmd = False
+    pending_val_cmd = False
     with tpath.open("r", encoding="utf-8", errors="replace") as fh:
         for line_idx, raw_line in enumerate(fh):
             if line_idx < start_line_idx:
@@ -125,33 +142,47 @@ def _window_error_or_validation_state(
             if not isinstance(obj, dict):
                 continue
             stype = obj.get("type")
+            si = obj.get("step_index")
             if stype == "PLANNER_RESPONSE":
                 last_planner_raw = obj
-                for tc in obj.get("tool_calls") or []:
-                    if not isinstance(tc, dict):
-                        continue
-                    tname = str(tc.get("name") or "").strip().lower()
-                    if tname in ("run_command", "execute_command", "bash", "shell"):
-                        cmd = _extract_shell_command_str(tc).lower()
-                        if any(tok in cmd for tok in _VALIDATION_CMD_TOKENS) or (
-                            "sync_tracking.py" in cmd and "--ack-editorial" in cmd
-                        ):
-                            explicit_validation_cmd = True
+                pending_val_cmd = False
+                after_prod = last_prod_step is None or (isinstance(si, int) and si > last_prod_step)
+                if after_prod:
+                    for tc in obj.get("tool_calls") or []:
+                        if not isinstance(tc, dict):
+                            continue
+                        tname = str(tc.get("name") or "").strip().lower()
+                        if tname in ("run_command", "execute_command", "bash", "shell"):
+                            cmd = _extract_shell_command_str(tc).lower()
+                            if any(tok in cmd for tok in _VALIDATION_CMD_TOKENS) or (
+                                "sync_tracking.py" in cmd and "--ack-editorial" in cmd
+                            ):
+                                pending_val_cmd = True
+                                break
             elif stype == "GENERIC":
                 last_generic_raw = obj
-                si = obj.get("step_index")
+                exit_code = _extract_shell_exit_code(obj.get("content"))
                 if (
                     isinstance(last_prod_step, int)
                     and isinstance(si, int)
                     and si > last_prod_step
-                    and _tr_reader.extract_shell_nonzero_code(obj.get("content")) is not None
+                    and exit_code is not None
+                    and exit_code != 0
                 ):
                     return False, False
+                if pending_val_cmd:
+                    if exit_code is not None and exit_code != 0:
+                        return False, False
+                    if exit_code == 0 and obj.get("status") == "DONE":
+                        explicit_validation_cmd = True
+                    pending_val_cmd = False
 
     if _is_reviewer_verdict_failed(last_planner_raw):
         return False, False
-    if last_generic_raw is not None and _tr_reader.extract_shell_nonzero_code(last_generic_raw.get("content")) is not None:
-        return False, False
+    if last_generic_raw is not None:
+        last_code = _extract_shell_exit_code(last_generic_raw.get("content"))
+        if last_code is not None and last_code != 0:
+            return False, False
 
     return True, bool(sig.get("has_verif_activity") or explicit_validation_cmd)
 

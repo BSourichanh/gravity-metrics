@@ -305,6 +305,87 @@ class TestCaptureStartAndPending(unittest.TestCase):
             self.assertIsNone(sig_plan_agent["first_plan_step"])
             self.assertTrue(sig_plan_agent["has_plan_activity"])
 
+    def test_spi2_strips_workflow_profile_and_mode_prefixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brain = root / "brain"
+            store = root / "store"
+            g_home = root / "gravity_home"
+            ws = root / "RepoWF"
+            ws.mkdir()
+            (g_home / "core").mkdir(parents=True)
+            (g_home / "core" / "modules.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "modules": [
+                            {
+                                "id": "workflow",
+                                "commands": ["/gravity-workflow"],
+                                "capture_policy": {
+                                    "commands": ["/gravity-workflow"],
+                                    "exclude_subcommands": ["status", "doctor", "help"],
+                                    "consultative_bypass": True,
+                                    "label_prefix": "workflow",
+                                },
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env_g = {"GRAVITY_HOME": str(g_home)}
+
+            cid_skip = "wf000001-1111-4111-8111-111111111111"
+            tpath_skip = _write_transcript(
+                brain / cid_skip,
+                [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "init"}],
+            )
+            for prompt in (
+                "/gravity-workflow quick status",
+                "/gravity-workflow standard doctor",
+                "/gravity-workflow deep pourquoi ce test echoue ?",
+                "/gravity-workflow unsafe",
+                "/gravity-workflow slow /other-cmd",
+                "/gravity-workflow fast evo --no-verify help",
+            ):
+                out = _run_pre_hook(
+                    {"conversationId": cid_skip, "transcriptPath": str(tpath_skip), "cwd": str(ws), "invocationNum": 0, "lastUserInput": prompt},
+                    store,
+                    brain,
+                    extra_env=env_g,
+                )
+                self.assertEqual(out, {})
+            self.assertEqual(load_active_captures(store), {})
+
+            for idx, (prefix, action_text) in enumerate(
+                (
+                    ("quick", "corrige le parser"),
+                    ("standard", "implémente le cache"),
+                    ("deep unsafe", "répare la fuite"),
+                ),
+                start=1,
+            ):
+                cid = f"wf00000{idx + 1}-1111-4111-8111-111111111111"
+                tpath = _write_transcript(
+                    brain / cid,
+                    [
+                        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "init"},
+                        {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-4-neon", "input_tokens": 500, "output_tokens": 50, "tool_calls": []},
+                    ],
+                )
+                _run_pre_hook(
+                    {"conversationId": cid, "transcriptPath": str(tpath), "cwd": str(ws), "invocationNum": 0, "lastUserInput": f"/gravity-workflow {prefix} {action_text}"},
+                    store,
+                    brain,
+                    extra_env=env_g,
+                )
+                caps = load_active_captures(store)
+                self.assertIn(cid, caps)
+                self.assertEqual(caps[cid]["source"], "workflow_auto")
+                for tok in prefix.split():
+                    self.assertNotIn(tok, caps[cid]["label"])
+
 
 if __name__ == "__main__":
     unittest.main()

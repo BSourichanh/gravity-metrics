@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **SPI-1 `by_workspace`, Project Tokens, Context Pressure KPIs & Confinement Hardening (`TASK-AUD-02`):**
+  - Extended `plugin/scripts/dashboard_provider.py` (`_aggregate_by_project`, `_aggregate_by_workspace`, `_compute_kpis`, `get_metrics_view`, `get_session_detail_view`, `get_audit_detail_view`, `main`) with `total_tokens`/`useful_tokens`/`workspace_kind` in `by_project`, real proportional `by_workspace` breakdown, `max_context_tokens`/`context_alerts_count`/`context_critical_count` in `kpis`, `ctx.get("gravity_home")` support, pre-read rejection of `<root_id>:code/` in `audit-detail`, and `truncated: True` + re-looping budget enforcement in `session-detail` (keeping `dashboard_provider.py` under `800` lines).
 - **Fail-Safe `Stop` Auto-Record Hook, Native Subagent Classification, Audit `linked_metrics` & 4-Axis Analytics (`TASK-UX-04`):**
   - Added `plugin/hooks/stop_auto_record.py` and declared active `Stop` handler (`python3 hooks/stop_auto_record.py`, timeout `10`, `"enabled": true`) in `plugin/hooks.json` to silently seal active captures (`archive_conversation(..., update_sealed=True)`, exit `0`, stdout `{}`) only when `fullyIdle=true`, zero errors, and a Validation marker is present.
   - Extended `plugin/metrics/pricing.py::classify_agent` to classify native Antigravity subagent types (`general`, `code_review`, `research`, `planner`, `builder`, `reviewer`) without falling back to `other`.
@@ -15,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Extended `plugin/scripts/dashboard_provider.py` (`_compute_kpis`, `_derive_pending_states_ro`, `get_metrics_view`) with `avg_tokens_per_session`, `avg_useful_tokens_per_session`, preserved `milestones` and `window_mode` in `pending_sessions`, 4-axis `analytics` (`by_agent_type`, `by_phase`, `by_session_mode`, `by_model`), and `audit_links_by_session` in strict read-only `< 450_000` B.
 
 ### Changed
+- **Confinement `audits/` & Fiabilisation Hooks (`TASK-AUD-02`):**
+  - Updated `plugin/metrics/audits_reader.py::discover_audit_roots` to reject symlinks/junctions across all parent segments from `ws_path` down to `ws_path / "audits" / "agents"`.
+  - Updated `plugin/hooks/stop_auto_record.py::_window_error_or_validation_state` so `explicit_validation_cmd` only activates on steps strictly after `last_prod_step` returning exit code `0`.
+  - Updated `plugin/hooks/pre_invocation_metrics.py::_match_capture_policy` to strip profile/mode prefixes (`quick`, `standard`, `deep`, `unsafe`, `slow`, `fast`) alongside `evo`/`--no-verify` before `exclude_subcommands` and `consultative_bypass`.
 - **Capture Startup, Conception `pending` Visibility, `session_meta` & `Planification` Signals (`TASK-UX-11`):**
   - Updated `plugin/metrics/milestone_analyzer.py::list_pending_sessions` to treat any active capture (`cap_entry is not None`, including `architect_auto`, `workflow_auto`, and `manual`) as non-noise as soon as `llm_calls >= 1` even in read-only `Conception`.
   - Updated `plugin/hooks/pre_invocation_metrics.py` (`_run_metrics_command` `action == "start"` and `_maybe_auto_start_policy_capture`) to record workspace provenance in `session_meta.json` (`record_session_meta`, preserving `workspace_kind == "atelier"` and filtering worktrees) while keeping `SessionStart` disabled in `plugin/hooks.json`.

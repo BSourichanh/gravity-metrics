@@ -825,6 +825,119 @@ class TestDashboardProviderSpi1(unittest.TestCase):
             pa_item = next(p for p in view_mut["pending_sessions"] if p["conversation_id"] == cid_pa)
             self.assertEqual(pa_item["llm_calls"], 2)
 
+    def test_by_workspace_project_tokens_context_kpis_gravity_home_code_id_and_detail_truncation(self) -> None:
+        from metrics import save_history
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            g_home = root / "g_home"
+            m_home = g_home / "metrics"
+            hist_path = m_home / "data" / "history.jsonl"
+            ws = root / "AtelierProj"
+            (ws / "audits" / "agents").mkdir(parents=True)
+            (ws / "audits" / "code").mkdir(parents=True)
+            (ws / "audits" / "agents" / "2026-11-30-ok.md").write_text("# Ok\n\nVerdict : PASS\n", encoding="utf-8")
+            (ws / "audits" / "code" / "secret.md").write_text("# Secret\n", encoding="utf-8")
+
+            records = [
+                {
+                    "conversation_id": "dddd0001-1111-2222-3333-000000000001",
+                    "status": "archived",
+                    "label": "multi-ws-run",
+                    "detail_slug": "multi-ws-run",
+                    "project": "AtelierProj",
+                    "input_tokens": 6_000,
+                    "cache_read_tokens": 2_000,
+                    "output_tokens": 2_000,
+                    "total_tokens": 10_000,
+                    "useful_tokens": 8_000,
+                    "max_context_tokens": 150_000,
+                    "cost_usd": 1.0,
+                    "cost_2027_usd": 0.8,
+                    "llm_calls": 10,
+                    "agents": 4,
+                    "workspace_share_pct": {"AtelierProj": 60.0, "CodeRepo": 40.0},
+                    "workspace_kinds": {"AtelierProj": "atelier", "CodeRepo": "code"},
+                },
+                {
+                    "conversation_id": "dddd0002-1111-2222-3333-000000000002",
+                    "status": "archived",
+                    "label": "legacy-crit-run",
+                    "detail_slug": "legacy-crit-run",
+                    "project": "Legacy-Studio",
+                    "input_tokens": 3_000,
+                    "cache_read_tokens": 1_000,
+                    "output_tokens": 1_000,
+                    "max_context_tokens": 250_000,
+                    "cost_usd": 0.5,
+                    "llm_calls": 5,
+                    "agents": 2,
+                },
+            ]
+            save_history(hist_path, records)
+
+            # Create oversized report JSON (10 agents < 20, still > MAX_PAYLOAD_BYTES)
+            rpt_dir = m_home / "reports"
+            rpt_dir.mkdir(parents=True, exist_ok=True)
+            big_blob = "X" * 60_000
+            (rpt_dir / "multi-ws-run.json").write_text(
+                json.dumps({
+                    "label": "multi-ws-run",
+                    "agents": [{"role": f"ag-{i}", "summary": big_blob} for i in range(10)],
+                }),
+                encoding="utf-8",
+            )
+
+            # Honoring ctx.gravity_home when GRAVITY_HOME and GRAVITY_METRICS_HOME are unset
+            env_clean = {"GRAVITY_HOME": "", "GRAVITY_METRICS_HOME": ""}
+            view = _invoke(
+                ["--view", "metrics", "--json"],
+                stdin_obj={"params": {}, "context": {"gravity_home": str(g_home), "audits_dirs": [str(ws / "audits")]}},
+                env_extra=env_clean,
+            )
+            self.assertEqual(view["total_records"], 2)
+            kpis = view["kpis"]
+            self.assertEqual(kpis["max_context_tokens"], 250_000)
+            self.assertEqual(kpis["context_alerts_count"], 2)
+            self.assertEqual(kpis["context_critical_count"], 1)
+
+            by_proj = {p["project"]: p for p in view["by_project"]}
+            self.assertEqual(by_proj["AtelierProj"]["total_tokens"], 10_000)
+            self.assertEqual(by_proj["AtelierProj"]["useful_tokens"], 8_000)
+            self.assertEqual(by_proj["AtelierProj"]["workspace_kind"], "atelier")
+            self.assertEqual(by_proj["Legacy-Studio"]["total_tokens"], 5_000)
+            self.assertEqual(by_proj["Legacy-Studio"]["useful_tokens"], 4_000)
+            self.assertEqual(by_proj["Legacy-Studio"]["workspace_kind"], "atelier")
+
+            by_ws = {w["workspace"]: w for w in view["by_workspace"]}
+            self.assertEqual(set(by_ws), {"AtelierProj", "CodeRepo", "Legacy-Studio"})
+            self.assertEqual(by_ws["AtelierProj"]["kind"], "atelier")
+            self.assertEqual(by_ws["AtelierProj"]["useful_tokens"], 4_800)
+            self.assertEqual(by_ws["CodeRepo"]["kind"], "code")
+            self.assertEqual(by_ws["CodeRepo"]["useful_tokens"], 3_200)
+            self.assertEqual(by_ws["Legacy-Studio"]["useful_tokens"], 4_000)
+
+            # Reject <root_id>:code/ and <root_id>:audits/code/ in audit-detail
+            root_id = view["audits"][0]["root_id"]
+            for bad_id in (f"{root_id}:code/secret.md", f"{root_id}:audits/code/secret.md"):
+                res_bad = _invoke(
+                    ["--view", "audit-detail", "--json"],
+                    stdin_obj={"params": {"audit_id": bad_id}, "context": {"gravity_home": str(g_home), "audits_dirs": [str(ws / "audits")]}},
+                    env_extra=env_clean,
+                )
+                self.assertFalse(res_bad["found"])
+                self.assertIn("forbidden", res_bad["error"].lower())
+
+            # session-detail truncation re-loop sets truncated=True and enforces MAX_PAYLOAD_BYTES
+            det = _invoke(
+                ["--view", "session-detail", "--json"],
+                stdin_obj={"params": {"target": "multi-ws-run"}, "context": {"gravity_home": str(g_home)}},
+                env_extra=env_clean,
+            )
+            self.assertTrue(det["found"])
+            self.assertTrue(det["truncated"])
+            self.assertLess(len(json.dumps(det, ensure_ascii=False).encode("utf-8")), 450_000)
+
 
 if __name__ == "__main__":
     unittest.main()

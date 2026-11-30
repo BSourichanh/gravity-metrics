@@ -347,6 +347,31 @@ class TestAuditsReader(unittest.TestCase):
                 self.skipTest("Symlink creation requires elevated privileges on this OS.")
             self.assertEqual(discover_audit_roots(workspace_dirs=[ws], include_cwd=False), [])
 
+    def test_rejects_symlink_on_parent_segments_between_ws_and_audits_agents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside_audits = root / "outside_audits"
+            (outside_audits / "agents").mkdir(parents=True)
+            (outside_audits / "agents" / "leak.md").write_text("# Leak\n", encoding="utf-8")
+
+            # 1) ws/audits is a symlink while ws/audits/agents is a real directory inside outside_audits
+            ws1 = root / "ws_parent_link"
+            ws1.mkdir()
+            try:
+                (ws1 / "audits").symlink_to(outside_audits, target_is_directory=True)
+            except OSError:
+                self.skipTest("Symlink creation requires elevated privileges on this OS.")
+            self.assertEqual(discover_audit_roots(workspace_dirs=[ws1], include_cwd=False), [])
+            self.assertEqual(list_audits(workspace_dirs=[ws1], include_cwd=False), ([], []))
+
+            # 2) ws itself is a symlink to outside_ws containing real audits/agents
+            outside_ws = root / "outside_ws"
+            (outside_ws / "audits" / "agents").mkdir(parents=True)
+            (outside_ws / "audits" / "agents" / "leak2.md").write_text("# Leak 2\n", encoding="utf-8")
+            ws2 = root / "ws_root_link"
+            ws2.symlink_to(outside_ws, target_is_directory=True)
+            self.assertEqual(discover_audit_roots(workspace_dirs=[ws2], include_cwd=False), [])
+
 
 if __name__ == "__main__":
     unittest.main()
