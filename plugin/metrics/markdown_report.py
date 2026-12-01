@@ -2,7 +2,7 @@
 """Génération des vues Markdown, chat et terminal des métriques Gravity (100 % stdlib)."""
 
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from .collector import METRICS_MARKER, METRICS_OPEN_MARKER, slugify_label
 from .formatters import (
@@ -16,6 +16,20 @@ from .formatters import (
     _status_badge,
 )
 from .pricing import CATEGORY_LABELS_FR
+
+
+def _pick_dur_s(obj: Dict[str, Any], active_key: str = "active_s", wall_key: str = "wall_clock_s") -> Tuple[float, float]:
+    wall = float(obj.get(wall_key) or 0.0)
+    raw_act = obj.get(active_key)
+    active = float(raw_act) if raw_act is not None else wall
+    return active, wall
+
+
+def _fmt_bucket_dur(data: Dict[str, Any]) -> str:
+    if data.get("active_s") is None and data.get("wall_span_s") is None:
+        return "—"
+    act, wall = _pick_dur_s(data, "active_s", "wall_span_s")
+    return f"{_fmt_dur(act)} (mural {_fmt_dur(wall)})" if abs(wall - act) >= 5.0 else _fmt_dur(act)
 
 
 def _md_cell(val: Any, fallback: str = "") -> str:
@@ -89,7 +103,9 @@ def render_metrics_markdown(records: List[Dict[str, Any]]) -> str:
         proj_cell = _md_cell(rec.get("project"), "—")
         agents_cell = f"{int(rec.get('agents') or 0)} (p.{int(rec.get('max_depth') or 0)})"
         par_f = float(rec.get("parallelism_factor") or 1.0)
-        dur_cell = f"{_fmt_dur(rec.get('wall_clock_s') or 0)} ({par_f:.2f}x)"
+        act_s, wall_s = _pick_dur_s(rec)
+        wall_note = f" · mural {_fmt_dur(wall_s)}" if abs(wall_s - act_s) >= 5.0 else ""
+        dur_cell = f"{_fmt_dur(act_s)} ({par_f:.2f}x{wall_note})"
         note_clean = _md_cell(rec.get("note"))
         details_links = f"[MD](reports/{slug}.md)"
         lines.append(
@@ -201,7 +217,8 @@ def render_terminal_table(records: List[Dict[str, Any]]) -> str:
         cache_s = f"{float(rec.get('cache_hit_rate_pct') or 0.0):.1f}%"
         ag_s = str(int(rec.get("agents") or 0))
         calls_s = str(int(rec.get("llm_calls") or 0))
-        dur_s = _fmt_dur(rec.get("wall_clock_s") or 0)
+        act_s, _ = _pick_dur_s(rec)
+        dur_s = _fmt_dur(act_s)
         al_s = _alerts_str(rec)
         note_s = str(rec.get("note") or "")[:36]
         lines.append(
@@ -301,10 +318,12 @@ def render_inspect_text(metrics: Dict[str, Any]) -> str:
         lines.append(
             f"Projet    : {metrics.get('project') or '-'} | Profil Gravity : {metrics.get('gravity_profile') or '-'}"
         )
+    act_s, wall_s = _pick_dur_s(s)
+    wall_note = f" (mural {_fmt_dur(wall_s)})" if abs(wall_s - act_s) >= 5.0 else ""
     lines.extend(
         [
             f"Mode      : {s.get('execution_mode', 'single')} (features: {', '.join(s.get('features_used') or ['single'])})",
-            f"Fenêtre   : {s['first_ts']} -> {s['last_ts']} ({_fmt_dur(s['wall_clock_s'])}, parallélisme {s['parallelism_factor']:.2f}x) [{_window_desc(win)}]",
+            f"Fenêtre   : {s['first_ts']} -> {s['last_ts']} ({_fmt_dur(act_s)} actif{wall_note}, parallélisme {s['parallelism_factor']:.2f}x) [{_window_desc(win)}]",
             f"Activité  : {s['total_agents']} agents (prof. {s['max_tree_depth']}) | {s['total_llm_calls']:,} appels LLM | {s['total_tool_calls']:,} outils | {s['total_error_steps']} erreurs ({s['error_rate_pct']:.2f}%)",
             f"Tokens    : in={s['input_tokens']:,} | cache={s['cache_read_tokens']:,} ({s['cache_hit_rate_pct']:.2f}%) | out={s['output_tokens']:,}",
             f"Coût      : ${c['total_usd']:.4f} (in ${c['input_usd']:.4f} + cache ${c['cache_read_usd']:.4f} + out ${c['output_usd']:.4f}) | économie cache ${c['cache_savings_usd']:.4f}",
@@ -394,16 +413,24 @@ def render_session_detail_markdown(metrics: Dict[str, Any]) -> str:
     proj_delta = proj_total - float(c["total_usd"])
     delta_sign = "+" if proj_delta >= 0 else "-"
     lifespans_s = s.get("sum_agent_lifespans_s")
-    dur_detail = (
-        f"cumulé : {_fmt_dur(lifespans_s)} · actif : {_fmt_dur(s['sum_agent_active_s'])}"
-        if lifespans_s is not None
-        else f"actif : {_fmt_dur(s['sum_agent_active_s'])}"
+    sum_act_s = s.get("sum_agent_active_s")
+    if sum_act_s is not None and lifespans_s is not None and abs(float(lifespans_s) - float(sum_act_s)) >= 5.0:
+        dur_detail = f"actif cumulé : {_fmt_dur(sum_act_s)} · brut : {_fmt_dur(lifespans_s)}"
+    elif sum_act_s is not None:
+        dur_detail = f"actif cumulé : {_fmt_dur(sum_act_s)}"
+    else:
+        dur_detail = f"cumulé : {_fmt_dur(lifespans_s or 0)}"
+    act_s, wall_s = _pick_dur_s(s)
+    dur_utc_txt = (
+        f"**{_fmt_dur(act_s)}** actifs (mural : {_fmt_dur(wall_s)})"
+        if abs(wall_s - act_s) >= 5.0
+        else f"**{_fmt_dur(act_s)}** actifs"
     )
     lines.extend(
         [
             f"- **Fenêtre mesurée** : {_window_desc(win)}",
             f"- **Profil tarifaire** : `{metrics['pricing_profile']}` (projection : `{metrics.get('secondary_pricing_profile') or 'N/A'}`)",
-            f"- **Fenêtre UTC** : `{s['first_ts']}` → `{s['last_ts']}` (**{_fmt_dur(s['wall_clock_s'])}** muraux)",
+            f"- **Fenêtre UTC** : `{s['first_ts']}` → `{s['last_ts']}` ({dur_utc_txt})",
             "",
             "## 1. Synthèse & Coûts",
             "",
@@ -418,8 +445,8 @@ def render_session_detail_markdown(metrics: Dict[str, Any]) -> str:
             "",
             "## 2. Répartition par Catégorie",
             "",
-            "| Catégorie | Agents | Appels | Input | Cache Read | Output | Coût USD | Part |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|",
+            "| Catégorie | Agents | Appels | Durée | Input | Cache Read | Output | Coût USD | Part |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for cat, data in metrics["by_category"].items():
@@ -427,7 +454,7 @@ def render_session_detail_markdown(metrics: Dict[str, Any]) -> str:
             continue
         lines.append(
             f"| {CATEGORY_LABELS_FR.get(cat, cat)} | {data['agents']} | {_fmt_int(data['llm_calls'])} | "
-            f"{_fmt_int(data['input_tokens'])} | {_fmt_int(data['cache_read_tokens'])} | "
+            f"{_fmt_bucket_dur(data)} | {_fmt_int(data['input_tokens'])} | {_fmt_int(data['cache_read_tokens'])} | "
             f"{_fmt_int(data['output_tokens'])} | ${data['cost_usd']['total_usd']:.4f} | **{data['cost_share_pct']:.2f}%** |"
         )
 
@@ -463,7 +490,7 @@ def render_session_detail_markdown(metrics: Dict[str, Any]) -> str:
         t1_s = (pdata.get("last_ts") or "")[11:19]
         pname_cell = _md_cell(pname, "—")
         lines.append(
-            f"| {pname_cell} | `{t0_s}`–`{t1_s}` | {_fmt_dur(pdata.get('wall_span_s') or 0)} | "
+            f"| {pname_cell} | `{t0_s}`–`{t1_s}` | {_fmt_bucket_dur(pdata)} | "
             f"{pdata['agents']} | {_fmt_int(pdata['llm_calls'])} | "
             f"${pdata['cost_usd']['total_usd']:.4f} | {pdata['cost_share_pct']:.2f}% |"
         )
@@ -607,6 +634,8 @@ def render_chat_summary_markdown(
     meta_parts.append(_window_desc(win))
 
     heading_state = "déjà archivée (immuable)" if already_archived else "archivée"
+    act_s, wall_s = _pick_dur_s(s)
+    dur_chat = f"`{_fmt_dur(act_s)}` actif (mural `{_fmt_dur(wall_s)}`)" if abs(wall_s - act_s) >= 5.0 else f"`{_fmt_dur(act_s)}`"
     lines = [
         METRICS_MARKER,
         f"### Gravity Metrics — `{saved_rec['label']}` {heading_state}",
@@ -618,7 +647,7 @@ def render_chat_summary_markdown(
         f"| **Coût USD (`{metrics['pricing_profile']}`)** | **${c['total_usd']:.4f}** | Input `${c['input_usd']:.4f}` · Cache `${c['cache_read_usd']:.4f}` · Output `${c['output_usd']:.4f}` |",
         f"| **Économie Cache / Proj. 2027** | **${c['cache_savings_usd']:.4f}** / **${saved_rec['cost_2027_usd']:.4f}** | Coût sans cache : `${c['without_cache_usd']:.4f}` |",
         f"| **Cache Hit %** | **{s['cache_hit_rate_pct']:.2f}%** | `{_fmt_int(s['input_tokens'])}` in · `{_fmt_int(s['cache_read_tokens'])}` cache · `{_fmt_int(s['output_tokens'])}` out |",
-        f"| **Orchestration** | **{s['total_agents']}** agent(s) · **{_fmt_int(s['total_llm_calls'])}** appels LLM | Mode `{s['execution_mode']}` · prof. `{s['max_tree_depth']}` · `{_fmt_dur(s['wall_clock_s'])}` (`{s['parallelism_factor']:.2f}x`) |",
+        f"| **Orchestration** | **{s['total_agents']}** agent(s) · **{_fmt_int(s['total_llm_calls'])}** appels LLM | Mode `{s['execution_mode']}` · prof. `{s['max_tree_depth']}` · {dur_chat} (`{s['parallelism_factor']:.2f}x`) |",
         f"| **Modèles** | {_format_models_summary(saved_rec)} | Erreurs : `{s['total_error_steps']}` (`{s['error_rate_pct']:.2f}%`) · Max Ctx : `{_fmt_int(saved_rec['max_context_tokens'])}` |",
         f"| **Alertes (`Dup / Rw / Int`)** | **`{_alerts_str(saved_rec)}`** | `D` doublons · `R` rewinds · `I` interrompus |",
     ]

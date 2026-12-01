@@ -872,6 +872,23 @@ class TestDashboardProviderSpi1(unittest.TestCase):
                     "cost_usd": 0.5,
                     "llm_calls": 5,
                     "agents": 2,
+                    "wall_clock_s": 300.0,
+                },
+                {
+                    "conversation_id": "dddd0003-1111-2222-3333-000000000003",
+                    "status": "archived",
+                    "label": "active-new-run",
+                    "detail_slug": "active-new-run",
+                    "project": "Legacy-Studio",
+                    "input_tokens": 1_000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 200,
+                    "max_context_tokens": 50_000,
+                    "cost_usd": 0.2,
+                    "llm_calls": 2,
+                    "agents": 1,
+                    "wall_clock_s": 600.0,
+                    "active_s": 120.0,
                 },
             ]
             save_history(hist_path, records)
@@ -895,7 +912,7 @@ class TestDashboardProviderSpi1(unittest.TestCase):
                 stdin_obj={"params": {}, "context": {"gravity_home": str(g_home), "audits_dirs": [str(ws / "audits")]}},
                 env_extra=env_clean,
             )
-            self.assertEqual(view["total_records"], 2)
+            self.assertEqual(view["total_records"], 3)
             kpis = view["kpis"]
             self.assertEqual(kpis["max_context_tokens"], 250_000)
             self.assertEqual(kpis["context_alerts_count"], 2)
@@ -905,9 +922,12 @@ class TestDashboardProviderSpi1(unittest.TestCase):
             self.assertEqual(by_proj["AtelierProj"]["total_tokens"], 10_000)
             self.assertEqual(by_proj["AtelierProj"]["useful_tokens"], 8_000)
             self.assertEqual(by_proj["AtelierProj"]["workspace_kind"], "atelier")
-            self.assertEqual(by_proj["Legacy-Studio"]["total_tokens"], 5_000)
-            self.assertEqual(by_proj["Legacy-Studio"]["useful_tokens"], 4_000)
+            self.assertEqual(by_proj["AtelierProj"]["active_s"], 0.0)
+            self.assertEqual(by_proj["Legacy-Studio"]["total_tokens"], 6_200)
+            self.assertEqual(by_proj["Legacy-Studio"]["useful_tokens"], 5_200)
             self.assertEqual(by_proj["Legacy-Studio"]["workspace_kind"], "atelier")
+            self.assertEqual(by_proj["Legacy-Studio"]["wall_clock_s"], 900.0)
+            self.assertEqual(by_proj["Legacy-Studio"]["active_s"], 420.0)
 
             by_ws = {w["workspace"]: w for w in view["by_workspace"]}
             self.assertEqual(set(by_ws), {"AtelierProj", "CodeRepo", "Legacy-Studio"})
@@ -915,7 +935,7 @@ class TestDashboardProviderSpi1(unittest.TestCase):
             self.assertEqual(by_ws["AtelierProj"]["useful_tokens"], 4_800)
             self.assertEqual(by_ws["CodeRepo"]["kind"], "code")
             self.assertEqual(by_ws["CodeRepo"]["useful_tokens"], 3_200)
-            self.assertEqual(by_ws["Legacy-Studio"]["useful_tokens"], 4_000)
+            self.assertEqual(by_ws["Legacy-Studio"]["useful_tokens"], 5_200)
 
             # Reject <root_id>:code/ and <root_id>:audits/code/ in audit-detail
             root_id = view["audits"][0]["root_id"]

@@ -60,6 +60,8 @@ from .prompt_classifier import (
 )
 from .transcript_index import (
     _get_transcript_index,
+    intervals_duration_s,
+    merge_active_intervals,
     parse_agent_transcript,
 )
 
@@ -112,6 +114,10 @@ def _aggregate_bucket(agents_subset: List[Dict[str, Any]]) -> Dict[str, Any]:
         dt0, dt1 = parse_iso_ts(t0), parse_iso_ts(t1)
         if dt0 and dt1:
             wall_span_s = round((dt1 - dt0).total_seconds(), 2)
+    active_s = round(
+        intervals_duration_s(merge_active_intervals([ag.get("_active_intervals") or [] for ag in agents_subset])),
+        2,
+    )
     return {
         "agents": len(agents_subset),
         "llm_calls": calls,
@@ -130,6 +136,7 @@ def _aggregate_bucket(agents_subset: List[Dict[str, Any]]) -> Dict[str, Any]:
         "first_ts": t0,
         "last_ts": t1,
         "wall_span_s": wall_span_s,
+        "active_s": active_s,
     }
 
 
@@ -300,6 +307,15 @@ def collect_run_metrics(
         dt0, dt1 = parse_iso_ts(t0_str), parse_iso_ts(t1_str)
         if dt0 and dt1:
             wall_clock_s = round((dt1 - dt0).total_seconds(), 2)
+    session_active_s = min(
+        wall_clock_s,
+        round(
+            intervals_duration_s(
+                merge_active_intervals([ag.get("_active_intervals") or [] for ag in enriched_agents])
+            ),
+            2,
+        ),
+    )
 
     error_denom = total_tool_calls if total_tool_calls > 0 else max(total_llm_calls, 1)
     error_rate_pct = round((total_error_steps / error_denom) * 100.0, 2) if total_steps > 0 else 0.0
@@ -505,9 +521,10 @@ def collect_run_metrics(
             "first_ts": t0_str,
             "last_ts": t1_str,
             "wall_clock_s": wall_clock_s,
+            "active_s": session_active_s,
             "sum_agent_lifespans_s": round(sum_lifespans, 2),
             "sum_agent_active_s": round(sum_active, 2),
-            "parallelism_factor": round(sum_lifespans / wall_clock_s, 2) if wall_clock_s > 0 else 1.0,
+            "parallelism_factor": round(max(1.0, sum_active / session_active_s), 2) if session_active_s > 0 else 1.0,
             "execution_mode": execution_mode,
             "features_used": features_used,
             "thinking_calls": tech_agg["thinking_calls"],

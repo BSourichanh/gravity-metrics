@@ -332,6 +332,13 @@ class TestSessionContinuityAndPhases(unittest.TestCase):
             )
 
             metrics = collect_run_metrics(cid, brain, CATALOG_PATH, gravity_window=True)
+            self.assertLessEqual(metrics["summary"]["active_s"], metrics["summary"]["wall_clock_s"])
+            self.assertLess(metrics["summary"]["active_s"], metrics["summary"]["wall_clock_s"])
+            self.assertGreaterEqual(metrics["summary"]["parallelism_factor"], 1.0)
+            for ag in metrics["agents"]:
+                self.assertNotIn("_active_intervals", ag)
+            for pdata in metrics["by_phase"].values():
+                self.assertIn("active_s", pdata)
             ms = metrics["milestones"]
             self.assertEqual(ms["mode"], "4_phases")
             self.assertEqual(ms["current_phase"], "Validation")
@@ -354,6 +361,9 @@ class TestSessionContinuityAndPhases(unittest.TestCase):
             )
 
             rec = to_session_record(metrics, label="ux01-phases")
+            self.assertEqual(rec["active_s"], metrics["summary"]["active_s"])
+            self.assertEqual(rec["sum_agent_active_s"], metrics["summary"]["sum_agent_active_s"])
+            self.assertEqual(rec["wall_clock_s"], metrics["summary"]["wall_clock_s"])
             self.assertEqual(
                 [p["id"] for p in rec["milestones"]["phases"]],
                 ["conception", "planification", "production", "validation"],

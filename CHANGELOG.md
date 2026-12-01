@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Extended `plugin/scripts/dashboard_provider.py` (`_compute_kpis`, `_derive_pending_states_ro`, `get_metrics_view`) with `avg_tokens_per_session`, `avg_useful_tokens_per_session`, preserved `milestones` and `window_mode` in `pending_sessions`, 4-axis `analytics` (`by_agent_type`, `by_phase`, `by_session_mode`, `by_model`), and `audit_links_by_session` in strict read-only `< 450_000` B.
 
 ### Changed
+- **Moteur Durée Active, Union Multi-Agents, Historique & Rapports (`TASK-MET-04`):**
+  - Ajouté `is_active_step_gap`, `append_active_interval`, `merge_active_intervals` et `intervals_duration_s` dans `plugin/metrics/transcript_index.py`, excluant les attentes `USER_INPUT` et `SYSTEM_MESSAGE` hors tâches background (`sender=.../task-*` ou `Task id "..."`) du calcul de `active_s` tout en exposant `_active_intervals` en interne (cap `120.0s`, `lifespan_s` et `idle_gap_s` préservés).
+  - Étendu `plugin/metrics/collector.py` (`_aggregate_bucket` et `collect_run_metrics`) pour calculer `active_s` par bucket et par session via l'union fusionnée des intervalles actifs (`active_s <= wall_clock_s`) et `parallelism_factor = round(max(1.0, sum_agent_active_s / active_s), 2)`.
+  - Persisté `active_s` et `sum_agent_active_s` (avec `wall_clock_s` conservé) dans `plugin/metrics/history.py::to_session_record` et exposé `active_s` par projet (repli `wall_clock_s` sur records legacy) dans `plugin/scripts/dashboard_provider.py::_aggregate_by_project` (`< 800` lignes).
+  - Mis à jour `plugin/metrics/markdown_report.py` (`render_metrics_markdown`, `render_terminal_table`, `render_inspect_text`, `render_session_detail_markdown`, `render_chat_summary_markdown`) pour afficher la durée active en principal (repli `wall_clock_s`) et le temps mural en secondaire discret lorsque l'écart `>= 5s`.
 - **Confinement `audits/` & Fiabilisation Hooks (`TASK-AUD-02`):**
   - Updated `plugin/metrics/audits_reader.py::discover_audit_roots` to reject symlinks/junctions across all parent segments from `ws_path` down to `ws_path / "audits" / "agents"`.
   - Updated `plugin/hooks/stop_auto_record.py::_window_error_or_validation_state` so `explicit_validation_cmd` only activates on steps strictly after `last_prod_step` returning exit code `0`.

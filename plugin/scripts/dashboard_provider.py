@@ -159,7 +159,7 @@ def _aggregate_by_project(records: Sequence[Dict[str, Any]]) -> List[Dict[str, A
     for rec in records:
         raw_p = str(rec.get("project") or "").strip()
         canon_p = proj_map.get(raw_p.casefold(), raw_p) if raw_p else "(sans projet)"
-        b = buckets.setdefault(canon_p.casefold(), {"project": canon_p, "sessions": 0, "cost_usd": 0.0, "cost_2027_usd": 0.0, "cache_sum": 0.0, "llm_calls": 0, "agents": 0, "wall_clock_s": 0.0, "total_tokens": 0, "useful_tokens": 0, "workspace_kind": "code"})
+        b = buckets.setdefault(canon_p.casefold(), {"project": canon_p, "sessions": 0, "cost_usd": 0.0, "cost_2027_usd": 0.0, "cache_sum": 0.0, "llm_calls": 0, "agents": 0, "wall_clock_s": 0.0, "active_s": 0.0, "total_tokens": 0, "useful_tokens": 0, "workspace_kind": "code"})
         c26 = float(rec.get("cost_usd") or 0.0)
         c27 = float(rec["cost_2027_usd"]) if rec.get("cost_2027_usd") is not None else c26
         _, _, r_tot, r_useful = extract_record_tokens(rec)
@@ -169,7 +169,9 @@ def _aggregate_by_project(records: Sequence[Dict[str, Any]]) -> List[Dict[str, A
         b["cache_sum"] += float(rec.get("cache_hit_rate_pct") or 0.0)
         b["llm_calls"] += safe_int(rec.get("llm_calls"))
         b["agents"] += safe_int(rec.get("agents"))
-        b["wall_clock_s"] += float(rec.get("wall_clock_s") or 0.0)
+        w_s = float(rec.get("wall_clock_s") or 0.0)
+        b["wall_clock_s"] += w_s
+        b["active_s"] += float(rec["active_s"]) if rec.get("active_s") is not None else w_s
         b["total_tokens"] += r_tot
         b["useful_tokens"] += r_useful
         if _resolve_ws_kind(rec, canon_p, allow_single_map=True) == "atelier":
@@ -182,7 +184,7 @@ def _aggregate_by_project(records: Sequence[Dict[str, Any]]) -> List[Dict[str, A
             "share_pct": round((b["cost_usd"] / tot_26) * 100.0, 2) if tot_26 > 0 else 0.0,
             "share_2027_pct": round((b["cost_2027_usd"] / tot_27) * 100.0, 2) if tot_27 > 0 else 0.0,
             "avg_cache_hit_rate_pct": round(b["cache_sum"] / b["sessions"], 2) if b["sessions"] else 0.0,
-            "llm_calls": b["llm_calls"], "agents": b["agents"], "wall_clock_s": round(b["wall_clock_s"], 2), "bridge_sessions": 0,
+            "llm_calls": b["llm_calls"], "agents": b["agents"], "wall_clock_s": round(b["wall_clock_s"], 2), "active_s": round(b["active_s"], 2), "bridge_sessions": 0,
             "total_tokens": b["total_tokens"], "useful_tokens": b["useful_tokens"], "workspace_kind": b["workspace_kind"],
         }
         for b in buckets.values()

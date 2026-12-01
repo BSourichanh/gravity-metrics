@@ -32,8 +32,11 @@ from metrics import (  # noqa: E402
     read_gravity_profile_summary,
     record_session_metrics,
     remove_session,
+    render_chat_summary_markdown,
+    render_inspect_text,
     render_metrics_markdown,
     render_session_detail_markdown,
+    render_terminal_table,
     resolve_gravity_window,
     resolve_model_pricing,
     save_history,
@@ -1668,6 +1671,121 @@ class TestReconciliationAndCompliance(unittest.TestCase):
             self.assertNotIn(cid, load_session_meta(store))
             self.assertNotIn(cid, load_active_captures(store))
             self.assertNotIn(cid, load_ignored_sessions(store))
+
+    def test_active_duration_filtering_parallel_union_history_and_reports(self) -> None:
+        from metrics.transcript_index import (
+            append_active_interval,
+            intervals_duration_s,
+            is_active_step_gap,
+            merge_active_intervals,
+        )
+
+        # AC-1: is_active_step_gap filtering
+        self.assertFalse(is_active_step_gap("USER_INPUT", "hello"))
+        self.assertFalse(is_active_step_gap("SYSTEM_MESSAGE", "[Message] sender=system content=wake"))
+        self.assertFalse(is_active_step_gap("SYSTEM_MESSAGE", "[Message] sender=abcd1234-1111-2222-3333-000000000001 content=done"))
+        self.assertTrue(is_active_step_gap("SYSTEM_MESSAGE", "[Message] sender=67906bbc-19c4-453b-a09f-2ef5df13b49f/task-19 content=ok"))
+        self.assertTrue(is_active_step_gap("SYSTEM_MESSAGE", 'Task id "67906bbc/task-3" finished'))
+        self.assertTrue(is_active_step_gap("PLANNER_RESPONSE", ""))
+        self.assertTrue(is_active_step_gap("GENERIC", "ok"))
+
+        # Interval helpers
+        ivs: list = []
+        append_active_interval(ivs, 10.0, 20.0)
+        append_active_interval(ivs, 15.0, 25.0)
+        append_active_interval(ivs, 30.0, 40.0)
+        self.assertEqual(ivs, [[10.0, 25.0], [30.0, 40.0]])
+        merged = merge_active_intervals([[[10.0, 25.0]], [[20.0, 35.0]]])
+        self.assertEqual(merged, [[10.0, 35.0]])
+        self.assertAlmostEqual(intervals_duration_s(merged), 25.0, places=2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brain = root / "brain"
+            store = root / "store"
+            root_id = "act-root-0001"
+            sub1_id = "act-sub1-0001"
+            sub2_id = "act-sub2-0002"
+
+            # Root: 0->20 active (20s), then 100s sleep on SYSTEM_MESSAGE(system),
+            # then 10s active -> 30s active; plus a 600s human wait before USER_INPUT (excluded)
+            _write_transcript(
+                brain / root_id,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-01T10:00:00Z", "content": "/gravity run"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-01T10:00:20Z", "model": "gemini-4-neon", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100, "tool_calls": [{"name": "invoke_subagent"}]},
+                    {"step_index": 2, "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-01T10:02:00Z", "content": "[Message] sender=system content=subagent done"},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-01T10:02:10Z", "model": "gemini-4-neon", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 50, "tool_calls": []},
+                    {"step_index": 4, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-01T10:12:10Z", "content": "thanks"},
+                    {"step_index": 5, "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-01T10:12:40Z", "content": 'Task id "act-root-0001/task-2" finished'},
+                ],
+            )
+            # Sub1: [20s..80s] = 60s; Sub2: [40s..100s] = 60s (overlap [40..80])
+            _write_subagent_meta(brain / root_id, sub1_id, "builder", "Builder 1", spawn_step=1)
+            _write_transcript(
+                brain / sub1_id,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-01T10:00:20Z", "content": "build 1"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-01T10:01:20Z", "model": "gemini-3.8-flash-tiered", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100, "tool_calls": [{"name": "finish"}]},
+                ],
+            )
+            _write_subagent_meta(brain / root_id, sub2_id, "reviewer", "Reviewer 2", spawn_step=1)
+            _write_transcript(
+                brain / sub2_id,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-01T10:00:40Z", "content": "review 2"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-01T10:01:40Z", "model": "gemini-3.8-flash-tiered", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100, "tool_calls": [{"name": "finish"}]},
+                ],
+            )
+
+            catalog = load_pricing_catalog(CATALOG_PATH)
+            parsed_root = parse_agent_transcript(brain / root_id / ".system_generated" / "logs" / "transcript.jsonl", catalog, "2026_nov_standard")
+            self.assertAlmostEqual(parsed_root["active_s"], 60.0, places=2)  # 20 + 10 + 30
+            self.assertAlmostEqual(parsed_root["lifespan_s"], 760.0, places=2)
+            self.assertAlmostEqual(parsed_root["idle_gap_s"], 700.0, places=2)
+            self.assertEqual(len(parsed_root["_active_intervals"]), 3)
+
+            metrics = collect_run_metrics(root_id, brain, CATALOG_PATH, label="act-union")
+            s = metrics["summary"]
+            # Union: [0..20] U [20..100] U [120..130] U [730..760] = 140s
+            self.assertAlmostEqual(s["wall_clock_s"], 760.0, places=2)
+            self.assertAlmostEqual(s["active_s"], 140.0, places=2)
+            self.assertLessEqual(s["active_s"], s["wall_clock_s"])
+            self.assertAlmostEqual(s["sum_agent_active_s"], 180.0, places=2)  # 60 + 60 + 60
+            self.assertAlmostEqual(s["parallelism_factor"], round(180.0 / 140.0, 2), places=2)
+            for ag in metrics["agents"]:
+                self.assertNotIn("_active_intervals", ag)
+            for bkt in metrics["by_category"].values():
+                self.assertIn("active_s", bkt)
+                self.assertIn("wall_span_s", bkt)
+
+            rec = to_session_record(metrics, label="act-union")
+            self.assertEqual(rec["active_s"], 140.0)
+            self.assertEqual(rec["sum_agent_active_s"], 180.0)
+            self.assertEqual(rec["wall_clock_s"], 760.0)
+
+            legacy_rec = dict(rec)
+            legacy_rec.pop("active_s", None)
+            legacy_rec["label"] = "legacy-rec"
+            legacy_rec["wall_clock_s"] = 300.0
+
+            md_hist = render_metrics_markdown([rec, legacy_rec])
+            self.assertIn("2m20s (1.29x · mural 12m40s)", md_hist)
+            self.assertIn("5m00s (1.29x)", md_hist)
+
+            term_tbl = render_terminal_table([rec, legacy_rec])
+            self.assertIn("2m20s", term_tbl)
+            self.assertIn("5m00s", term_tbl)
+
+            insp_txt = render_inspect_text(metrics)
+            self.assertIn("2m20s actif (mural 12m40s)", insp_txt)
+
+            det_md = render_session_detail_markdown(metrics)
+            self.assertIn("**2m20s** actifs (mural : 12m40s)", det_md)
+            self.assertIn("actif cumulé : 3m00s · brut : 14m40s", det_md)
+
+            chat_md = render_chat_summary_markdown(metrics, rec, store, reports_written=False)
+            self.assertIn("`2m20s` actif (mural `12m40s`)", chat_md)
 
 
 if __name__ == "__main__":

@@ -163,6 +163,8 @@ def to_session_record(
         "started_at": s["first_ts"],
         "ended_at": s["last_ts"],
         "wall_clock_s": s["wall_clock_s"],
+        "active_s": s.get("active_s", s["wall_clock_s"]),
+        "sum_agent_active_s": s.get("sum_agent_active_s", 0.0),
         "parallelism_factor": s.get("parallelism_factor", 1.0),
         "execution_mode": s.get("execution_mode", "single"),
         "features_used": s.get("features_used", ["single"]),

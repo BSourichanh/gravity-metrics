@@ -191,6 +191,52 @@ _ECOSYSTEM_DOC_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_DOC_PATH_RE = re.compile(r"(?:^|/)tasks/", re.IGNORECASE)
+_TASK_SYS_SENDER_RE = re.compile(r"\bsender=[^\s]+/task-\d+\b")
+
+
+def is_active_step_gap(step_type: str, content: Any) -> bool:
+    """Retourne True si l'écart menant au step compte comme durée active de l'agent."""
+    if step_type == "USER_INPUT":
+        return False
+    if step_type == "SYSTEM_MESSAGE":
+        text = content if isinstance(content, str) else str(content or "")
+        return bool(_TASK_SYS_SENDER_RE.search(text) or 'Task id "' in text)
+    return True
+
+
+def append_active_interval(intervals: List[List[float]], start_ep: float, end_ep: float) -> None:
+    """Ajoute `[start_ep, end_ep]` à une liste triée en fusionnant les chevauchements."""
+    s, e = float(start_ep), float(end_ep)
+    if e <= s:
+        return
+    if not intervals or s > intervals[-1][1]:
+        intervals.append([s, e])
+    elif s >= intervals[-1][0]:
+        intervals[-1][1] = max(intervals[-1][1], e)
+    else:
+        intervals[:] = merge_active_intervals([intervals, [[s, e]]])
+
+
+def merge_active_intervals(interval_lists: Any) -> List[List[float]]:
+    """Fusionne plusieurs listes d'intervalles `[start_ep, end_ep]` en union triée disjointe."""
+    flat = sorted(
+        (float(iv[0]), float(iv[1]))
+        for item in (interval_lists or ()) if item
+        for iv in ([item] if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], (int, float)) else item)
+        if len(iv) >= 2 and float(iv[1]) > float(iv[0])
+    )
+    merged: List[List[float]] = []
+    for s, e in flat:
+        if not merged or s > merged[-1][1]:
+            merged.append([s, e])
+        else:
+            merged[-1][1] = max(merged[-1][1], e)
+    return merged
+
+
+def intervals_duration_s(intervals: Any) -> float:
+    """Retourne la durée totale (s) d'une liste d'intervalles disjoints `[start_ep, end_ep]`."""
+    return sum(max(0.0, float(iv[1]) - float(iv[0])) for iv in (intervals or ()) if len(iv) >= 2)
 
 
 def _is_excluded_edit_doc_path(raw_path: str) -> bool:
@@ -436,7 +482,7 @@ def parse_agent_transcript(
     cold_cache_calls = cold_cache_input_tokens = 0
     cold_cache_cost_raw = 0.0
 
-    timestamps: List[datetime] = []
+    timed_steps: List[Tuple[datetime, int, str, Any]] = []
     prev_non_sys: Optional[Dict[str, Any]] = None
     last_non_sys: Optional[Dict[str, Any]] = None
     last_planner_resp: Optional[Dict[str, Any]] = None
@@ -474,7 +520,7 @@ def parse_agent_transcript(
                 step_type, status = obj.get("type"), obj.get("status")
                 dt = parse_iso_ts(obj.get("created_at"))
                 if dt is not None:
-                    timestamps.append(dt)
+                    timed_steps.append((dt, line_idx, str(step_type or ""), obj.get("content")))
                 tech_acc.feed(obj, dt)
 
                 if step_type != "SYSTEM_MESSAGE":
@@ -629,13 +675,21 @@ def parse_agent_transcript(
                     and trailing_all_clean
                 )
 
-    ts_sorted = sorted(timestamps)
-    first_dt, last_dt = (ts_sorted[0], ts_sorted[-1]) if ts_sorted else (None, None)
+    timed_steps.sort(key=lambda item: (item[0], item[1]))
+    first_dt, last_dt = (timed_steps[0][0], timed_steps[-1][0]) if timed_steps else (None, None)
     lifespan_s = round((last_dt - first_dt).total_seconds(), 2) if first_dt and last_dt else 0.0
-    deltas = [max(0.0, (ts_sorted[i] - ts_sorted[i - 1]).total_seconds()) for i in range(1, len(ts_sorted))]
-    active_s = round(sum(min(d, active_gap_cap_s) for d in deltas), 2)
+    active_intervals: List[List[float]] = []
+    max_gap_s = 0.0
+    for idx in range(1, len(timed_steps)):
+        t1, _, stype, scontent = timed_steps[idx]
+        d = max(0.0, (t1 - timed_steps[idx - 1][0]).total_seconds())
+        max_gap_s = max(max_gap_s, d)
+        if d > 0.0 and is_active_step_gap(stype, scontent):
+            t1_ep = t1.timestamp()
+            append_active_interval(active_intervals, t1_ep - min(d, active_gap_cap_s), t1_ep)
+    active_s = round(intervals_duration_s(active_intervals), 2)
     idle_gap_s = round(max(0.0, lifespan_s - active_s), 2)
-    max_gap_s = round(max(deltas), 2) if deltas else 0.0
+    max_gap_s = round(max_gap_s, 2)
 
     models_out = {
         m_name: {
@@ -702,6 +756,7 @@ def parse_agent_transcript(
         "active_s": active_s,
         "idle_gap_s": idle_gap_s,
         "max_gap_s": max_gap_s,
+        "_active_intervals": active_intervals,
         "_raw_cost": cost_acc,
         "_raw_proj": proj_acc,
         "_user_prompts": user_prompt_texts,
