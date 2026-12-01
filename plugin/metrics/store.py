@@ -19,6 +19,10 @@ _atomic_io = importlib.import_module("_shared.atomic_io")
 _path_safety = importlib.import_module("_shared.path_safety")
 _signal_bus = importlib.import_module("_shared.signal_bus")
 
+from .agent_tree import (
+    is_bridge_child_conversation,
+    load_known_child_conversation_ids,
+)
 from .collector import (
     collect_run_metrics,
     resolve_conversation_id_in_brain,
@@ -45,6 +49,7 @@ from .lifecycle import (
 )
 from .markdown_report import render_metrics_markdown, render_session_detail_markdown
 from .pricing import default_store_dir
+from .transcript_index import _get_transcript_index
 
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -390,6 +395,26 @@ def archive_conversation(
             eff_project = str(matched_hist["project"]).strip()
 
     tpath = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    if not force:
+        tx = _get_transcript_index(tpath)
+        known_child_ids = load_known_child_conversation_ids(brain_dir)
+        cid_low = cid.lower()
+        if (
+            cid in known_child_ids
+            or any(k.lower() == cid_low for k in known_child_ids)
+            or is_bridge_child_conversation(
+                cid,
+                first_prompt_raw=tx.get("first_prompt_raw"),
+                brain_dir=brain_dir,
+            )
+        ):
+            raise ValueError(
+                f"Conversation {cid!r} est un sous-agent/enfant connu ; archivage refusé sans force=True."
+            )
+        if not update_sealed and tx.get("first_prompt_raw") is None:
+            raise ValueError(
+                f"Conversation {cid!r} ne contient aucun USER_INPUT ; archivage refusé sans force=True."
+            )
     if update_sealed and not eff_full and eff_from_step is None and (eff_label.strip() or eff_slug):
         u_from, u_full, u_label, u_proj, u_existing = resolve_sealed_update_target(
             history_path, cid, label=eff_label, detail_slug=eff_slug, project=eff_project,

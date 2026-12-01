@@ -19,9 +19,11 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from metrics import (  # noqa: E402
+    archive_conversation,
     collect_run_metrics,
     list_pending_sessions,
     load_active_captures,
+    load_known_child_conversation_ids,
     load_session_meta,
     start_active_capture,
 )
@@ -385,6 +387,134 @@ class TestCaptureStartAndPending(unittest.TestCase):
                 self.assertEqual(caps[cid]["source"], "workflow_auto")
                 for tok in prefix.split():
                     self.assertNotIn(tok, caps[cid]["label"])
+
+    def test_swarm_members_child_detection_and_archive_conversation_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brain = root / "brain"
+            store = root / "store"
+            hist_path = store / "data" / "history.jsonl"
+
+            cid_root = "swm00001-1111-4111-8111-111111111111"
+            cid_worker = "swm00002-1111-4111-8111-111111111111"
+            cid_coord_other = "swm00003-1111-4111-8111-111111111111"
+            cid_sub = "swm00004-1111-4111-8111-111111111111"
+            cid_bridge = "swm00005-1111-4111-8111-111111111111"
+            cid_zero_ui = "swm00006-1111-4111-8111-111111111111"
+
+            _write_transcript(
+                brain / cid_root,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-01T10:00:00Z", "content": "/gravity-workflow implémente"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-01T10:00:10Z", "model": "gemini-4-neon", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 100, "tool_calls": [{"name": "swarm"}]},
+                ],
+            )
+            swarm_dir = brain / cid_root / ".system_generated" / "swarm"
+            swarm_dir.mkdir(parents=True, exist_ok=True)
+            (swarm_dir / "members.json").write_text(
+                json.dumps(
+                    {
+                        "title": "Test Swarm",
+                        "members": {
+                            "coordinator": {"conversation_id": cid_coord_other, "role": "coordinator"},
+                            "self-coord": {"conversation_id": cid_root, "role": "worker"},
+                            "b-w1-worker": {"conversation_id": cid_worker, "role": "worker"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sub_dir = brain / cid_root / ".system_generated" / "subagents"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            (sub_dir / f"{cid_sub}.json").write_text(
+                json.dumps({"conversationId": cid_sub, "subagentDescriptor": {"typeName": "general", "role": "helper"}}),
+                encoding="utf-8",
+            )
+
+            _write_transcript(
+                brain / cid_worker,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-01T10:00:15Z", "content": "/gravity worker"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-01T10:00:20Z", "model": "gemini-4-neon", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 50, "tool_calls": []},
+                ],
+            )
+            _write_transcript(
+                brain / cid_sub,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-01T10:00:25Z", "content": "Subagent task"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-01T10:00:30Z", "model": "gemini-4-neon", "input_tokens": 400, "cache_read_tokens": 0, "output_tokens": 40, "tool_calls": []},
+                ],
+            )
+            _write_transcript(
+                brain / cid_bridge,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-01T10:00:35Z", "content": "[GRAVITY-BRIDGE | job=1] worker"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-01T10:00:40Z", "model": "gemini-4-neon", "input_tokens": 400, "cache_read_tokens": 0, "output_tokens": 40, "tool_calls": []},
+                ],
+            )
+            _write_transcript(
+                brain / cid_zero_ui,
+                [
+                    {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-01T10:00:45Z", "model": "gemini-4-neon", "input_tokens": 300, "cache_read_tokens": 0, "output_tokens": 30, "tool_calls": []},
+                ],
+            )
+
+            known_children = load_known_child_conversation_ids(brain)
+            self.assertIn(cid_worker, known_children)
+            self.assertIn(cid_sub, known_children)
+            self.assertNotIn(cid_coord_other, known_children)
+            self.assertNotIn(cid_root, known_children)
+
+            pending_cids = {p["conversation_id"] for p in list_pending_sessions(brain, hist_path, store_dir=store, include_noise=True)}
+            self.assertIn(cid_root, pending_cids)
+            self.assertNotIn(cid_worker, pending_cids)
+            self.assertNotIn(cid_sub, pending_cids)
+            self.assertNotIn(cid_bridge, pending_cids)
+
+            for blocked_cid in (cid_worker, cid_sub, cid_bridge, cid_zero_ui):
+                with self.assertRaises(ValueError, msg=blocked_cid):
+                    archive_conversation(
+                        blocked_cid,
+                        store_dir=store,
+                        history_path=hist_path,
+                        brain_dir=brain,
+                        catalog_path=CATALOG_PATH,
+                    )
+
+            # Root coordinator conversation succeeds cleanly
+            saved_root, _, _ = archive_conversation(
+                cid_root,
+                store_dir=store,
+                history_path=hist_path,
+                brain_dir=brain,
+                catalog_path=CATALOG_PATH,
+                label="root-swarm",
+            )
+            self.assertEqual(saved_root["conversation_id"], cid_root)
+
+            # force=True bypasses the guard when explicitly requested
+            forced_rec, _, _ = archive_conversation(
+                cid_zero_ui,
+                store_dir=store,
+                history_path=hist_path,
+                brain_dir=brain,
+                catalog_path=CATALOG_PATH,
+                label="forced-zero-ui",
+                force=True,
+            )
+            self.assertEqual(forced_rec["conversation_id"], cid_zero_ui)
+
+            # update_sealed=True does not reject missing USER_INPUT on existing root seal
+            upd_rec, _, _ = archive_conversation(
+                cid_zero_ui,
+                store_dir=store,
+                history_path=hist_path,
+                brain_dir=brain,
+                catalog_path=CATALOG_PATH,
+                label="forced-zero-ui",
+                update_sealed=True,
+            )
+            self.assertEqual(upd_rec["conversation_id"], cid_zero_ui)
 
 
 if __name__ == "__main__":

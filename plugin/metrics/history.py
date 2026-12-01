@@ -369,6 +369,9 @@ def build_recorded_index(
         slug = str(rec.get("detail_slug") or "").strip() or slugify_label(label, f"session-{cid[:8]}")
         archived_at = str(rec.get("archived_at") or (rec.get("added_at") if status == "archived" else "") or "").strip()
         _, _, tot_tokens, useful_tokens = extract_record_tokens(rec)
+        raw_ui = rec.get("user_inputs")
+        raw_feats = rec.get("features_used")
+        raw_rls = rec.get("root_last_step_index")
         summary = {
             "conversation_id": cid,
             "label": label,
@@ -382,6 +385,14 @@ def build_recorded_index(
             "agents": safe_int(rec.get("agents")),
             "primary_model": str(rec.get("primary_model") or "").strip(),
             "current_phase": str(rec.get("current_phase") or "").strip(),
+            "window_mode": str(rec.get("window_mode") or "").strip(),
+            "features_used": (
+                [str(f).strip() for f in raw_feats if isinstance(f, str) and f.strip()]
+                if isinstance(raw_feats, list)
+                else None
+            ),
+            "user_inputs": safe_int(raw_ui) if (raw_ui is not None and not isinstance(raw_ui, bool)) else None,
+            "root_last_step_index": raw_rls if _is_int_step(raw_rls) else None,
         }
         max_ep, max_iso = record_max_timestamp(rec)
         cand_key = (1 if status == "archived" else 0, max_ep, max_iso, idx)

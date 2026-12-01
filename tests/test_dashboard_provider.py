@@ -575,6 +575,10 @@ class TestDashboardProviderSpi1(unittest.TestCase):
                     "agents": 2,
                     "primary_model": "gemini-3.8-flash-tiered",
                     "current_phase": "Clôture / Enregistrée",
+                    "window_mode": "gravity_session",
+                    "features_used": ["gravity", "swarm"],
+                    "user_inputs": 2,
+                    "root_last_step_index": 7,
                 },
                 {
                     "conversation_id": "cid-multi-1",
@@ -589,6 +593,10 @@ class TestDashboardProviderSpi1(unittest.TestCase):
                     "agents": 3,
                     "primary_model": "gemini-3.8-flash-tiered",
                     "current_phase": "Clôture / Enregistrée",
+                    "window_mode": "gravity_session",
+                    "features_used": ["gravity", "swarm"],
+                    "user_inputs": 2,
+                    "root_last_step_index": 7,
                 },
                 {
                     "conversation_id": "cid-active-only",
@@ -627,13 +635,48 @@ class TestDashboardProviderSpi1(unittest.TestCase):
             for k in (
                 "label", "project", "status", "detail_slug", "ended_at", "archived_at",
                 "total_tokens", "useful_tokens", "agents", "primary_model", "current_phase",
+                "window_mode", "features_used", "user_inputs", "root_last_step_index",
             ):
                 self.assertIn(k, rec_by_cid["cid-multi-1"])
+            self.assertEqual(rec_by_cid["cid-multi-1"]["window_mode"], "gravity_session")
+            self.assertEqual(rec_by_cid["cid-multi-1"]["features_used"], ["gravity", "swarm"])
+            self.assertEqual(rec_by_cid["cid-multi-1"]["user_inputs"], 2)
+            self.assertEqual(rec_by_cid["cid-multi-1"]["root_last_step_index"], 7)
+
+            # Legacy/mock records without the extended fields preserve None/empty without false 0
+            self.assertEqual(rec_by_cid["cid-arch-00"]["window_mode"], "")
+            self.assertIsNone(rec_by_cid["cid-arch-00"]["features_used"])
+            self.assertIsNone(rec_by_cid["cid-arch-00"]["user_inputs"])
+            self.assertIsNone(rec_by_cid["cid-arch-00"]["root_last_step_index"])
 
             recent = res["recent_archived"]
             self.assertEqual(len(recent), 30)
             self.assertEqual(recent[0]["conversation_id"], "cid-multi-1")
+            self.assertEqual(recent[0]["window_mode"], "gravity_session")
+            self.assertEqual(recent[0]["features_used"], ["gravity", "swarm"])
+            self.assertEqual(recent[0]["user_inputs"], 2)
+            self.assertEqual(recent[0]["root_last_step_index"], 7)
             self.assertTrue(all(item["conversation_id"] != "cid-active-only" for item in recent))
+
+            # Explicit zero values (user_inputs=0, root_last_step_index=0) are preserved
+            records.append({
+                "conversation_id": "cid-zero-inputs",
+                "status": "archived",
+                "label": "zero-ui-run",
+                "ended_at": "2026-11-27T16:30:00Z",
+                "archived_at": "2026-11-27T16:31:00Z",
+                "window_mode": "full_conversation",
+                "features_used": ["single"],
+                "user_inputs": 0,
+                "root_last_step_index": 0,
+            })
+            save_history(hist_path, records)
+            res_zero = _invoke(["--view", "live-meta", "--metrics-home", str(m_home), "--json"])
+            zero_entry = res_zero["recorded_by_cid"]["cid-zero-inputs"]
+            self.assertEqual(zero_entry["window_mode"], "full_conversation")
+            self.assertEqual(zero_entry["features_used"], ["single"])
+            self.assertEqual(zero_entry["user_inputs"], 0)
+            self.assertEqual(zero_entry["root_last_step_index"], 0)
 
             # Modifying history.jsonl invalidates live-meta signature
             sig_before = res["signature"]

@@ -485,7 +485,7 @@ class TestPreInvocationHook(unittest.TestCase):
             _write_transcript(
                 brain / root_cid,
                 [
-                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-22T13:00:00Z", "content": "/gravity-architect sync"},
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-22T13:00:00Z", "content": "/gravity-architect spec handoff"},
                     {
                         "step_index": 1,
                         "type": "PLANNER_RESPONSE",

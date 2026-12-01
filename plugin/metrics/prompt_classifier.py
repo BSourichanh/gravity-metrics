@@ -76,13 +76,24 @@ _SWARM_CMD_RE = re.compile(r"^/swarm(?::swarm)?(?:\s|$)", re.IGNORECASE)
 _GRAVITY_CONSULTATIVE_SUBCMDS = frozenset(
     {"status", "doctor", "dashboard", "modules", "help", "overview"}
 )
-_GRAVITY_CORE_ONLY_RE = re.compile(
-    r"^/gravity(?::gravity)?(?:\s+(.*))?$",
-    re.IGNORECASE | re.DOTALL,
+_ARCHITECT_CONSULTATIVE_SUBCMDS = frozenset(
+    {"init", "add", "sync", "status", "archive", "audit", "help"}
 )
-_GRAVITY_CMD_RE = re.compile(
-    r"^/(?:gravity-workflow(?::gravity-workflow)?|gravity-architect(?::gravity-architect)?|gravity-bridge(?::gravity-bridge)?|gravity(?::gravity)?(?!\s*$)(?!\s+(?:status|doctor|dashboard|modules|help|overview)(?:\s|$)))(?:\s|$)",
-    re.IGNORECASE,
+_WORKFLOW_CONSULTATIVE_SUBCMDS = frozenset(
+    {"status", "evals", "init", "help"}
+)
+_WORKFLOW_PREFIX_TOKENS = frozenset(
+    {"evo", "quick", "standard", "deep", "--no-verify", "unsafe", "slow", "fast"}
+)
+_WORKFLOW_PROFILE_TOKENS = frozenset({"evo", "quick", "standard", "deep"})
+_GRAVITY_SESSION_RULES = {
+    "gravity": (frozenset(), _GRAVITY_CONSULTATIVE_SUBCMDS),
+    "gravity-architect": (frozenset(), _ARCHITECT_CONSULTATIVE_SUBCMDS),
+    "gravity-workflow": (_WORKFLOW_PREFIX_TOKENS, _WORKFLOW_CONSULTATIVE_SUBCMDS),
+}
+_GRAVITY_CMD_HEAD_RE = re.compile(
+    r"^/(gravity(?:-workflow|-architect|-bridge)?)(?::\1)?(?:\s+(.*))?$",
+    re.IGNORECASE | re.DOTALL,
 )
 _GRAVITY_LEADING_AXES_RE = re.compile(
     r"^/(?:gravity-workflow|gravity-architect|gravity-bridge|gravity|boost|grill-me|plan|caveman)(?::[a-z0-9_-]+)?(?=\s|$)"
@@ -332,19 +343,27 @@ def is_gravity_metrics_capture_prompt(raw: str) -> bool:
 
 
 def is_gravity_session_prompt(raw: str) -> bool:
-    """Retourne True si le prompt lance `/gravity` non consultatif, `/gravity-workflow`, `/gravity-architect` ou `/gravity-bridge`."""
+    """Retourne True si le prompt lance `/gravity`, `/gravity-workflow`, `/gravity-architect` non consultatif ou `/gravity-bridge`."""
     txt = extract_user_request_text(raw)
-    if not _GRAVITY_CMD_RE.match(txt) or is_gravity_metrics_prompt(txt):
+    if not txt or is_gravity_metrics_prompt(txt):
         return False
-    m_core = _GRAVITY_CORE_ONLY_RE.match(txt)
-    if m_core is not None:
-        rest = (m_core.group(1) or "").strip()
-        if not rest:
-            return False
-        first_tok = rest.split(None, 1)[0].strip().lower()
-        if first_tok in _GRAVITY_CONSULTATIVE_SUBCMDS:
-            return False
-    return True
+    m = _GRAVITY_CMD_HEAD_RE.match(txt)
+    if m is None:
+        return False
+    cmd = m.group(1).lower()
+    if cmd == "gravity-bridge":
+        return True
+    prefixes, consultative = _GRAVITY_SESSION_RULES[cmd]
+    rest = (m.group(2) or "").strip()
+    if not rest:
+        return False
+    tokens = rest.split()
+    idx = 0
+    while idx < len(tokens) and tokens[idx].strip().lower() in prefixes:
+        idx += 1
+    if idx >= len(tokens):
+        return any(t.strip().lower() in _WORKFLOW_PROFILE_TOKENS for t in tokens)
+    return tokens[idx].strip().lower() not in consultative
 
 
 def _default_workflow_home() -> Path:

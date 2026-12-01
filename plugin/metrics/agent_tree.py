@@ -291,6 +291,30 @@ def load_known_child_conversation_ids(
                 continue
             child_ids.add(wcid)
 
+        members_file = cdir / ".system_generated" / "swarm" / "members.json"
+        if members_file.is_file():
+            try:
+                swarm_data = json.loads(members_file.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                swarm_data = None
+            if isinstance(swarm_data, dict):
+                raw_members = swarm_data.get("members")
+                member_items = (
+                    raw_members.values()
+                    if isinstance(raw_members, dict)
+                    else (raw_members if isinstance(raw_members, list) else ())
+                )
+                for member in member_items:
+                    if not isinstance(member, dict):
+                        continue
+                    role = str(member.get("role") or "").strip().lower()
+                    if role == "coordinator":
+                        continue
+                    mcid = str(member.get("conversation_id") or member.get("conversationId") or "").strip()
+                    if not mcid or mcid == cdir.name or mcid.lower() == cdir_lower:
+                        continue
+                    child_ids.add(mcid)
+
     return child_ids
 
 

@@ -41,6 +41,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Aligned `plugin/metrics/milestone_analyzer.py` on the 4 cycle phases (`conception`, `planification`, `production`, `validation`) with `planner`/`reviewer`/`builder` + token distribution, and checked sealed `[window_start_step..root_last_step_index]` overlap in `_is_window_archived` and `plugin/metrics/history.py::find_archived_session`.
   - Persisted per-phase `tokens`, `category_tokens` (`{agents, tokens, useful_tokens}`), and extended `models` (`agents`, `tokens`, `useful_tokens`) in `plugin/metrics/history.py::to_session_record` with full backward compatibility for legacy `history.jsonl` records.
 
+### Fixed
+- **Gravity-Only Consultative Filter, Extended `live-meta` Index & Subagent Archive Guard (`TASK-MET-07`):**
+  - Updated `plugin/metrics/prompt_classifier.py::is_gravity_session_prompt` to exclude bare `/gravity-architect` and consultative subcommands (`init`, `add`, `sync`, `status`, `archive`, `audit`, `help`), as well as bare `/gravity-workflow` and consultative subcommands (`status`, `evals`, `init`, `help`) even after mode/profile prefixes (`evo`, `quick`, `standard`, `deep`, `--no-verify`, `unsafe`, `slow`, `fast`), while preserving `True` for `/gravity-workflow quick|standard|deep|evo`, `/gravity-bridge*`, and `/gravity init`.
+  - Extended `plugin/metrics/history.py::build_recorded_index` to expose `window_mode`, `features_used`, `user_inputs`, and `root_last_step_index` in `recorded_by_cid` and `recent_archived` summaries without modifying `plugin/scripts/dashboard_provider.py` (`794` lines).
+  - Updated `plugin/metrics/agent_tree.py::load_known_child_conversation_ids` to scan `.system_generated/swarm/members.json` (excluding `role == "coordinator"` and `member_cid == parent_cid`).
+  - Added archive guardrails in `plugin/metrics/store.py::archive_conversation` (`not force`) raising `ValueError` for known child/bridge conversations and transcripts with `0 USER_INPUT` (`first_prompt_raw is None`, outside `update_sealed`), while preserving `cli.py add` on non-slash prompts.
+
 ## [0.6.0] - 2026-11-27
 
 ### Added
