@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from .collector import METRICS_MARKER, METRICS_OPEN_MARKER, slugify_label
+from .diaulos_metrics import normalize_diaulos_block, render_diaulos_markdown_section
 from .formatters import (
     _alerts_str,
     _bridge_badge,
@@ -396,6 +397,7 @@ def render_session_detail_markdown(metrics: Dict[str, Any]) -> str:
     dq = metrics["data_quality"]
     tu = metrics.get("tool_usage") or {"total_calls": 0, "by_tool": {}, "top_errors": []}
     win = metrics.get("window") or {}
+    d_info = normalize_diaulos_block(metrics.get("diaulos"), fallback_user_inputs=s.get("total_user_inputs"))
 
     lines: List[str] = [
         f"# Détail Session Gravity — `{metrics['label']}`",
@@ -441,6 +443,7 @@ def render_session_detail_markdown(metrics: Dict[str, Any]) -> str:
             f"| **Économie grâce au cache** | **${c['cache_savings_usd']:.4f}** | Sans cache : ${c['without_cache_usd']:.4f} (Cache Hit : **{s['cache_hit_rate_pct']:.2f}%**) |",
             f"| **Agents / Profondeur max** | **{s['total_agents']}** / {s['max_tree_depth']} | Parallélisme : **{s['parallelism_factor']:.2f}x** ({dur_detail}) |",
             f"| **Appels LLM / Appels outils** | **{_fmt_int(s['total_llm_calls'])}** / **{_fmt_int(s['total_tool_calls'])}** | Erreurs : {s['total_error_steps']} ({s['error_rate_pct']:.2f}%) · Inputs utilisateur : {s['total_user_inputs']} |",
+            f"| **Tours humain / Échanges pairs** | **{d_info['user_turns']}** / **{d_info['peer_turns_total']}** | Entrants : {d_info['peer_turns_in']} · Sortants : {d_info['peer_turns_out']} · Interruptions bridge : {d_info['bridge_interruptions']} |",
             f"| **Tokens (In / Cache / Out)** | **{_fmt_int(s['total_tokens'])}** | {_fmt_int(s['input_tokens'])} / {_fmt_int(s['cache_read_tokens'])} / {_fmt_int(s['output_tokens'])} |",
             "",
             "## 2. Répartition par Catégorie",
@@ -604,6 +607,7 @@ def render_session_detail_markdown(metrics: Dict[str, Any]) -> str:
                 f"${ag['cost_usd']['total_usd']:.4f} | `{jst}` |"
             )
 
+    lines.extend(render_diaulos_markdown_section(d_info))
     lines.append("")
     return "\n".join(lines)
 

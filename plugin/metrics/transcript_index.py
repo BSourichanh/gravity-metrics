@@ -19,6 +19,8 @@ _tr_reader = importlib.import_module("_shared.transcript_reader")
 extract_shell_nonzero_code = _tr_reader.extract_shell_nonzero_code
 parse_iso_ts = _tr_reader.parse_iso_ts
 
+from .diaulos_metrics import DiaulosAccumulator, extract_bridge_send_targets, parse_bridge_messages
+
 from .pricing import (
     _add_cost,
     _empty_cost_acc,
@@ -327,9 +329,10 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                 content = str(obj.get("content") or "")
                 is_user = step_type == "USER_INPUT"
                 metrics_action = ""
-                is_metrics = is_gravity = is_architect = is_architect_archive = is_swarm = is_workflow = False
+                is_metrics = is_gravity = is_architect = is_architect_archive = is_swarm = is_workflow = is_bridge_in = False
                 clean_prompt = ""
                 if is_user:
+                    is_bridge_in = bool(parse_bridge_messages(content))
                     if first_prompt_raw is None:
                         first_prompt_raw = content
                     clean_prompt = extract_user_request_text(content)[:160]
@@ -350,6 +353,7 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                 has_open_marker = step_type == "SYSTEM_MESSAGE" and (METRICS_OPEN_MARKER in content or METRICS_OPEN_MARKER in meta_str)
 
                 tool_names: List[str] = []
+                bridge_send_targets: List[str] = []
                 has_push_or_verif = has_cli_record_or_archive = has_swarm_or_subagent_tool = False
                 has_direct_edit_tool = has_work_activity = has_plan_signal = False
                 if step_type == "PLANNER_RESPONSE":
@@ -384,6 +388,7 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                                 has_cli_record_or_archive = True
                             if "waves.py" in cmd_str:
                                 has_plan_signal = True
+                            bridge_send_targets.extend(extract_bridge_send_targets(cmd_raw))
 
                 entries.append(
                     {
@@ -392,7 +397,8 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                         "type": step_type,
                         "status": str(obj.get("status") or ""),
                         "created_at": created_at,
-                        "is_user": is_user,
+                        "is_user": is_user, "is_human_user": is_user and not is_bridge_in, "is_bridge_in": is_bridge_in,
+                        "bridge_send_targets": bridge_send_targets,
                         "is_metrics": is_metrics,
                         "metrics_action": metrics_action,
                         "is_gravity": is_gravity,
@@ -494,6 +500,7 @@ def parse_agent_transcript(
     step_costs: List[Dict[str, Any]] = []
     tech_acc = TechnicalSignalAccumulator()
     ws_acc = WorkspaceSignalAccumulator()
+    diaulos_acc = DiaulosAccumulator()
 
     if tpath.is_file():
         with tpath.open("r", encoding="utf-8", errors="replace") as fh:
@@ -524,6 +531,7 @@ def parse_agent_transcript(
                 if dt is not None:
                     timed_steps.append((dt, line_idx, str(step_type or ""), obj.get("content")))
                 tech_acc.feed(obj, dt)
+                diaulos_acc.feed(obj, dt, line_idx)
 
                 if step_type != "SYSTEM_MESSAGE":
                     prev_non_sys, last_non_sys = last_non_sys, obj
@@ -714,6 +722,7 @@ def parse_agent_transcript(
         "total_steps": total_steps,
         "llm_calls": llm_calls,
         "user_inputs": user_inputs,
+        "user_turns": diaulos_acc.user_turns,
         "system_messages": system_messages,
         "error_steps": error_steps,
         "invalid_steps": invalid_steps,
@@ -765,5 +774,6 @@ def parse_agent_transcript(
         "_step_costs": step_costs,
         "_reviewer_verdict_failed": _is_reviewer_verdict_failed(last_planner_resp),
         "_workspace_signals": ws_acc.finalize(),
+        "_diaulos": diaulos_acc.finalize(),
         **tech_acc.finalize(),
     }

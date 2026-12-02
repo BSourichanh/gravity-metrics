@@ -27,6 +27,7 @@ from .agent_tree import (
     resolve_conversation_id_in_brain,
 )
 from .continuous_phases import resolve_session_mode
+from .diaulos_metrics import merge_diaulos_metrics
 from .lifecycle import load_active_captures, load_session_meta, normalize_session_mode
 from .milestone_analyzer import (
     _compute_pending_milestones,
@@ -403,6 +404,7 @@ def collect_run_metrics(
         by_workspace[ws_name] = agg
 
     tech_agg = aggregate_technical_signals(enriched_agents)
+    diaulos_agg = merge_diaulos_metrics([ag.get("_diaulos") for ag in enriched_agents])
 
     dup_groups_map: Dict[Tuple[Optional[str], str, str], List[Dict[str, Any]]] = defaultdict(list)
     for ag in enriched_agents:
@@ -549,8 +551,12 @@ def collect_run_metrics(
             "latency_avg_ms": tech_agg["latency_avg_ms"],
             "latency_p50_ms": tech_agg["latency_p50_ms"],
             "latency_p95_ms": tech_agg["latency_p95_ms"],
+            "user_turns": diaulos_agg["user_turns"],
+            "peer_turns_in": diaulos_agg["peer_turns_in"],
+            "peer_turns_out": diaulos_agg["peer_turns_out"],
         },
         "technical_signals": tech_agg,
+        "diaulos": diaulos_agg,
         "by_category": by_category,
         "by_model": by_model,
         "by_phase": by_phase,

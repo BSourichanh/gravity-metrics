@@ -32,6 +32,7 @@ from metrics import (  # noqa: E402
 from metrics.lifecycle import PURGE_STATE_FILENAME, load_purge_state, normalize_session_mode  # noqa: E402
 from metrics.pricing import build_analytics, extract_record_tokens, safe_int  # noqa: E402
 from metrics.store import PURGE_SCOPES, apply_purge, reopen_session_metrics  # noqa: E402
+from metrics.diaulos_metrics import normalize_diaulos_record, summarize_diaulos_kpis  # noqa: E402
 
 DEFAULT_LIMIT, MAX_LIMIT, MAX_PAYLOAD_BYTES, MAX_AGENTS_IN_DETAIL = 100, 500, 450_000, 200
 _HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,}(?:-[0-9a-fA-F]{0,4}){0,4}$")
@@ -132,6 +133,7 @@ def _load_history_ro(history_path: Path, warnings: List[str]) -> List[Dict[str, 
             rec["bridge_children_count"] = 0
         if not rec.get("detail_slug"):
             rec["detail_slug"] = slugify_label(str(rec.get("label") or ""), f"session-{str(rec['conversation_id'])[:8]}")
+        normalize_diaulos_record(rec, reports_dir=history_path.parent.parent / "reports")
         records.append(rec)
     return records
 
@@ -266,6 +268,7 @@ def _compute_kpis(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "context_critical_count": sum(1 for v in ctx_vals if v > 200_000),
         "total_llm_calls": sum(safe_int(r.get("llm_calls")) for r in records),
         "bridge_sessions_count": 0, "bridge_children_total": 0,
+        **summarize_diaulos_kpis(records),
     }
 
 
@@ -522,6 +525,7 @@ def get_session_detail_view(target: str, *, m_home: Path) -> Dict[str, Any]:
         if _path_safety.is_within_root(reports_dir, md_cand := reports_dir / f"{slug}.md"):
             report_md_uri = _file_uri_if_exists(md_cand)
 
+    normalize_diaulos_record(detail_data)
     result: Dict[str, Any] = {
         "found": True, "source": source, "summary_only": source == "history_fallback",
         "truncated": False, "target": clean_target, "slug": slug,
