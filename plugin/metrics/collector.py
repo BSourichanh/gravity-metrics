@@ -26,7 +26,8 @@ from .agent_tree import (
     load_known_child_conversation_ids,
     resolve_conversation_id_in_brain,
 )
-from .lifecycle import load_session_meta
+from .continuous_phases import resolve_session_mode
+from .lifecycle import load_active_captures, load_session_meta, normalize_session_mode
 from .milestone_analyzer import (
     _compute_pending_milestones,
     _compute_session_milestones,
@@ -158,8 +159,11 @@ def collect_run_metrics(
     gravity_profile: str = "",
     store_dir: Optional[Union[Path, str]] = None,
     self_archiving: bool = False,
+    session_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Collecte et agrège les métriques et coûts complets d'un arbre de conversation."""
+    if session_mode is not None and (not isinstance(session_mode, str) or bool(session_mode.strip())):
+        normalize_session_mode(session_mode, strict=True)
     catalog = load_pricing_catalog(pricing_catalog_path)
     nodes = discover_agent_tree(root_id, brain_dir)
     if not nodes:
@@ -468,6 +472,15 @@ def collect_run_metrics(
         ag_out["by_model"] = clean_models
         agents_clean.append(ag_out)
 
+    active_cap = load_active_captures(store_dir).get(root_id) or {}
+    persisted_mode = active_cap.get("session_mode") or meta_entry.get("session_mode")
+    resolved_session_mode = resolve_session_mode(
+        explicit_mode=session_mode,
+        persisted_mode=persisted_mode,
+        root_transcript_path=root_node["transcript_path"],
+        window_info=window_info,
+        enriched_agents=enriched_agents,
+    )
     milestones = _compute_session_milestones(
         root_id=root_id,
         root_transcript_path=root_node["transcript_path"],
@@ -476,6 +489,7 @@ def collect_run_metrics(
         bridge_pending_jobs=[],
         total_cost_float=total_cost_float,
         is_archived=False,
+        session_mode=resolved_session_mode,
     )
 
     return {
@@ -484,6 +498,7 @@ def collect_run_metrics(
         "root_conversation_id": root_id,
         "project": resolved_project,
         "gravity_profile": str(gravity_profile or "").strip(),
+        "session_mode": resolved_session_mode,
         "window": {
             "mode": window_info["mode"],
             "start_step_index": window_info["start_step_index"],

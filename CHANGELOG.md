@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Mode continu & ventilation d'activité step-by-step (`TASK-UX-30`):**
+  - Créé `plugin/metrics/continuous_phases.py` (`detect_continuous_signals`, `resolve_session_mode`, `compute_continuous_milestones`, `compute_continuous_pending_milestones`) : détection automatique de `session_mode="continuous"` sur `/goal`, échanges pairs actifs (`<bridge-message>` / `bridge.py send` hors cycle `/gravity-architect` séquentiel unique, sans faux positif sur le préambule `SessionStart`) ou flag explicite, et ventilation sans verrou monotone par activité (`conception`, `planification`, `production`, `validation`) en `active_s`, tokens, appels LLM, coûts et pourcentages.
+  - Ajouté un dispatch léger (`<= 15` lignes) dans `plugin/metrics/milestone_analyzer.py` (`< 800` lignes) pour `_compute_session_milestones`, `_compute_pending_milestones` et `list_pending_sessions` en mode continu tout en préservant 100 % le mode `"cycle"`.
+  - Propagé `session_mode` et la ventilation continue dans `plugin/metrics/collector.py::collect_run_metrics` (avec validation *fail-closed* de `session_mode` et rétrocompatibilité `history.jsonl`), avec couverture complète dans `tests/test_continuous_phases.py`.
 - **Cycle de vie `reopen`, mode `session_mode` (`cycle` | `continuous`) & `--json` global CLI (`TASK-UX-26`):**
   - Ajouté `SESSION_MODES`, `normalize_session_mode` et `reopen_active_capture` dans `plugin/metrics/lifecycle.py`, ainsi que la persistance `session_mode` (`"cycle"` par défaut rétrocompatible) dans `load_session_meta`, `record_session_meta`, `load_active_captures` et `start_active_capture`.
   - Ajouté `reopen_session_metrics` dans `plugin/metrics/store.py` (conversion atomique `history.jsonl` → `active_captures.json` en préservant `from_step`, `label`, `project`, `full_conversation`, `note` et `session_mode`, avec garde-fou anti-conflit si une capture active existe déjà sur le même `conversation_id`), et propagé `session_mode` dans `record_session_metrics` / `archive_conversation`.

@@ -22,6 +22,7 @@ from .agent_tree import (
     is_bridge_child_conversation,
     load_known_child_conversation_ids,
 )
+from .continuous_phases import compute_continuous_milestones, compute_continuous_pending_milestones, resolve_session_mode
 from .lifecycle import (
     load_active_captures,
     load_ignored_sessions,
@@ -366,6 +367,7 @@ def _compute_session_milestones(
     bridge_pending_jobs: List[Dict[str, Any]],
     total_cost_float: float,
     is_archived: bool = False,
+    session_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Déduit les 4 jalons alignés (`conception`, `planification`, `production`, `validation`) ou repli 2 jalons."""
     tx = _get_transcript_index(root_transcript_path)
@@ -373,6 +375,11 @@ def _compute_session_milestones(
     s_line = int(window_info.get("start_line_idx") or 0)
     e_line = window_info.get("end_line_idx")
     win_entries = [e for e in entries if e["line_idx"] >= s_line and (e_line is None or e["line_idx"] < e_line)]
+    if resolve_session_mode(explicit_mode=session_mode, root_transcript_path=root_transcript_path, window_info=window_info, win_entries=win_entries, enriched_agents=enriched_agents) == "continuous":
+        return compute_continuous_milestones(
+            root_id=root_id, root_transcript_path=root_transcript_path, window_info=window_info,
+            enriched_agents=enriched_agents, total_cost_float=total_cost_float, is_archived=is_archived, win_entries=win_entries,
+        )
 
     root_agent = next((a for a in enriched_agents if a["conversation_id"] == root_id), None)
     bridge_agents = [a for a in enriched_agents if a.get("source") == "bridge"]
@@ -584,11 +591,18 @@ def _compute_pending_milestones(
     has_workflow_children: bool,
     wf_children: Optional[List[Dict[str, Any]]] = None,
     subagent_children: Optional[List[Dict[str, Any]]] = None,
+    root_transcript_path: Optional[Union[Path, str]] = None,
+    persisted_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     win_entries = [
         e for e in entries
         if e["line_idx"] >= start_line_idx and (end_line_idx is None or e["line_idx"] < end_line_idx)
     ]
+    if resolve_session_mode(persisted_mode=persisted_mode, root_transcript_path=root_transcript_path, window_info={"start_line_idx": start_line_idx, "end_line_idx": end_line_idx}, win_entries=win_entries) == "continuous":
+        return compute_continuous_pending_milestones(
+            root_transcript_path=root_transcript_path, start_line_idx=start_line_idx, end_line_idx=end_line_idx,
+            win_entries=win_entries, wf_children=wf_children, subagent_children=subagent_children,
+        )
     prod_subagents = [a for a in (subagent_children or []) if _is_prod_subagent(a)]
     wf_list = list(wf_children or [])
     if has_workflow_children and not wf_list:
@@ -742,9 +756,9 @@ def list_pending_sessions(
         if not include_noise and not wf_children and not any(_is_prod_subagent(s) for s in active_subagents) and cap_entry is None and not has_work_activity:
             continue
         active_wf = [c for c in wf_children if not apply_win or _is_spawn_in_window(c.get("spawn_step_index"), None, None, win)]
-        milestones = _compute_pending_milestones(entries, start_idx, end_idx, [], [], bool(wf_children), wf_children=active_wf, subagent_children=active_subagents)
-
         meta_entry = session_meta.get(cdir.name) or {}
+        p_mode = (cap_entry or {}).get("session_mode") or meta_entry.get("session_mode")
+        milestones = _compute_pending_milestones(entries, start_idx, end_idx, [], [], bool(wf_children), wf_children=active_wf, subagent_children=active_subagents, root_transcript_path=tpath, persisted_mode=p_mode)
         resolved_proj = str((cap_entry or {}).get("project") or "").strip() or str(meta_entry.get("project") or "").strip()
         updated_at = last_ts or datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         item: Dict[str, Any] = {
@@ -759,6 +773,7 @@ def list_pending_sessions(
             "is_active": is_active,
             "active_capture": dict(cap_entry) if isinstance(cap_entry, dict) else None,
             "current_phase": milestones["current_phase"],
+            "session_mode": milestones.get("session_mode", "cycle"),
             "milestones": milestones,
             "bridge_children_count": 0,
             "bridge_pending_jobs_count": 0,
