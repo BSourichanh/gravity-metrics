@@ -25,6 +25,25 @@ from .pricing import default_store_dir
 MAX_SESSION_META_ENTRIES = 500
 MAX_SUPPRESSED_CIDS = 500
 PURGE_STATE_FILENAME = "purge_state.json"
+SESSION_MODES = ("cycle", "continuous")
+
+
+def normalize_session_mode(
+    value: Any,
+    *,
+    default: str = "cycle",
+    strict: bool = False,
+) -> str:
+    """Valide et normalise `session_mode` (`'cycle'` ou `'continuous'`, défaut `'cycle'`)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if isinstance(value, str):
+        clean = value.strip().lower()
+        if clean in SESSION_MODES:
+            return clean
+    if strict:
+        raise ValueError(f"session_mode invalide : {value!r} (attendu: {', '.join(SESSION_MODES)}).")
+    return default
 
 
 def _now_iso_utc() -> str:
@@ -87,14 +106,14 @@ def _is_worktree_path(cwd: str) -> bool:
 
 
 def load_session_meta(store_dir: Optional[Union[Path, str]] = None) -> Dict[str, Dict[str, Any]]:
-    """Retourne la carte `{conversation_id: {cwd, project, started_at, updated_at}}`."""
+    """Retourne la carte `{conversation_id: {cwd, project, session_mode, started_at, updated_at}}`."""
     s_dir = _resolve_dir(store_dir)
     raw = _read_json_dict(s_dir / "session_meta.json")
     sessions = raw.get("sessions")
     if not isinstance(sessions, dict):
         return {}
     return {
-        str(k): dict(v)
+        str(k): {**v, "session_mode": normalize_session_mode(v.get("session_mode"))}
         for k, v in sessions.items()
         if isinstance(k, str)
         and k.strip()
@@ -108,12 +127,15 @@ def record_session_meta(
     *,
     cwd: str = "",
     project: str = "",
+    session_mode: Optional[str] = None,
     store_dir: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
-    """Enregistre ou met à jour la provenance workspace d'une conversation dans `session_meta.json`."""
+    """Enregistre ou met à jour la provenance workspace et `session_mode` dans `session_meta.json`."""
     cid = str(conversation_id or "").strip()
     if not cid:
         return {}
+    has_explicit_mode = session_mode is not None and (not isinstance(session_mode, str) or bool(session_mode.strip()))
+    explicit_mode = normalize_session_mode(session_mode, strict=True) if has_explicit_mode else None
     clean_cwd = str(cwd or "").strip()
     if _is_worktree_path(clean_cwd):
         return {}
@@ -139,6 +161,7 @@ def record_session_meta(
         entry = {
             "cwd": clean_cwd or str(prev.get("cwd") or ""),
             "project": clean_proj or str(prev.get("project") or ""),
+            "session_mode": explicit_mode or normalize_session_mode(prev.get("session_mode")),
             "started_at": str(prev.get("started_at") or now_iso),
             "updated_at": now_iso,
         }
@@ -215,14 +238,14 @@ def current_turn_start_step_in_transcript(
 
 
 def load_active_captures(store_dir: Optional[Union[Path, str]] = None) -> Dict[str, Dict[str, Any]]:
-    """Retourne les captures actives démarrées via `/gravity-metrics start`."""
+    """Retourne les captures actives démarrées via `/gravity-metrics start` ou `reopen`."""
     s_dir = _resolve_dir(store_dir)
     raw = _read_json_dict(s_dir / "active_captures.json")
     captures = raw.get("captures")
     if not isinstance(captures, dict):
         return {}
     return {
-        str(k): dict(v)
+        str(k): {**v, "session_mode": normalize_session_mode(v.get("session_mode"))}
         for k, v in captures.items()
         if isinstance(k, str) and k.strip() and isinstance(v, dict)
     }
@@ -235,6 +258,7 @@ def start_active_capture(
     label: str = "",
     project: str = "",
     source: str = "manual",
+    session_mode: Optional[str] = None,
     store_dir: Optional[Union[Path, str]] = None,
     overwrite: bool = False,
 ) -> Dict[str, Any]:
@@ -242,7 +266,10 @@ def start_active_capture(
     cid = str(conversation_id or "").strip()
     if not cid:
         raise ValueError("conversation_id requis pour démarrer une capture.")
+    has_explicit_mode = session_mode is not None and (not isinstance(session_mode, str) or bool(session_mode.strip()))
+    explicit_mode = normalize_session_mode(session_mode, strict=True) if has_explicit_mode else None
     s_dir = _resolve_dir(store_dir)
+    eff_mode = explicit_mode or normalize_session_mode((load_session_meta(s_dir).get(cid) or {}).get("session_mode"))
     cap_path = s_dir / "active_captures.json"
     now_iso = _now_iso_utc()
     entry = {
@@ -250,6 +277,7 @@ def start_active_capture(
         "label": str(label or "").strip(),
         "project": str(project or "").strip(),
         "source": str(source or "manual").strip() or "manual",
+        "session_mode": eff_mode,
         "started_at": now_iso,
         "updated_at": now_iso,
     }
@@ -258,13 +286,68 @@ def start_active_capture(
         raw = _read_json_dict(cap_path)
         captures = raw.get("captures") if isinstance(raw.get("captures"), dict) else {}
         if not overwrite and isinstance(captures.get(cid), dict):
-            result_entry = dict(captures[cid])
+            result_entry = {**captures[cid], "session_mode": normalize_session_mode(captures[cid].get("session_mode"))}
         else:
             captures[cid] = entry
             _atomic_write_json(cap_path, {"schema_version": 1, "captures": captures})
             result_entry = entry
     clear_suppressed_cid(cid, store_dir=store_dir)
     return result_entry
+
+
+def reopen_active_capture(
+    conversation_id: str,
+    *,
+    from_step: Optional[int] = None,
+    label: str = "",
+    project: str = "",
+    full_conversation: bool = False,
+    session_mode: Optional[str] = None,
+    note: str = "",
+    started_at: str = "",
+    window_mode: str = "",
+    store_dir: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    """Recrée atomiquement une capture active dans `active_captures.json` (échoue si déjà active)."""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        raise ValueError("conversation_id requis pour rouvrir une capture.")
+    eff_mode = normalize_session_mode(session_mode, strict=True)
+    eff_from = (
+        max(0, int(from_step))
+        if isinstance(from_step, int) and not isinstance(from_step, bool)
+        else None
+    )
+    eff_full = bool(full_conversation) or (eff_from is None)
+    s_dir = _resolve_dir(store_dir)
+    cap_path = s_dir / "active_captures.json"
+    now_iso = _now_iso_utc()
+    entry: Dict[str, Any] = {
+        "start_step": eff_from if eff_from is not None else 0,
+        "from_step": eff_from,
+        "full_conversation": eff_full,
+        "label": str(label or "").strip(),
+        "project": str(project or "").strip(),
+        "session_mode": eff_mode,
+        "source": "reopen",
+        "started_at": str(started_at or "").strip() or now_iso,
+        "reopened_at": now_iso,
+        "updated_at": now_iso,
+    }
+    if str(note or "").strip():
+        entry["note"] = str(note).strip()
+    if str(window_mode or "").strip():
+        entry["window_mode"] = str(window_mode).strip()
+    with state_file_lock(cap_path):
+        raw = _read_json_dict(cap_path)
+        captures = raw.get("captures") if isinstance(raw.get("captures"), dict) else {}
+        if isinstance(captures.get(cid), dict):
+            raise ValueError(f"Une capture active existe déjà pour la conversation {cid!r}.")
+        captures[cid] = entry
+        _atomic_write_json(cap_path, {"schema_version": 1, "captures": captures})
+    clear_suppressed_cid(cid, store_dir=s_dir)
+    unignore_session(cid, store_dir=s_dir)
+    return dict(entry)
 
 
 def pop_active_capture(

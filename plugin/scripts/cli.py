@@ -29,6 +29,7 @@ from metrics import (  # noqa: E402
     load_session_for_inspect,
     next_step_index_in_transcript,
     read_gravity_profile_summary,
+    record_session_meta,
     record_session_metrics,
     regenerate_views,
     render_inspect_text,
@@ -40,7 +41,7 @@ from metrics import (  # noqa: E402
     unignore_session,
     update_session_metadata,
 )
-from metrics.store import PURGE_SCOPES, apply_purge  # noqa: E402
+from metrics.store import PURGE_SCOPES, apply_purge, reopen_session_metrics  # noqa: E402
 
 DEFAULT_CATALOG_PATH = PLUGIN_ROOT / "config" / "pricing_catalog.json"
 
@@ -191,23 +192,34 @@ def _cmd_start(args: argparse.Namespace) -> int:
         )
     )
     project = args.workspace.expanduser().resolve().name if args.workspace else ""
+    session_mode = "continuous" if getattr(args, "continuous", False) else None
     cap = start_active_capture(
         cid,
         start_step=start_step,
         label=args.label,
         project=project,
+        session_mode=session_mode,
         store_dir=store_dir,
         overwrite=True,
     )
+    eff_mode = cap.get("session_mode", "cycle")
+    if args.workspace or eff_mode == "continuous":
+        record_session_meta(
+            cid,
+            cwd=str(args.workspace.expanduser().resolve()) if args.workspace else "",
+            project=project,
+            session_mode=eff_mode,
+            store_dir=store_dir,
+        )
     state_path = store_dir / "active_captures.json"
     if args.json:
-        _emit_json({"ok": True, "conversation_id": cid, "capture": cap, "state_path": str(state_path)})
+        _emit_json({"ok": True, "conversation_id": cid, "session_mode": eff_mode, "capture": cap, "state_path": str(state_path)})
         return 0
     lbl_txt = cap.get("label") or "(auto)"
     proj_txt = cap.get("project") or "(aucun)"
     print(
         f"[OK] Capture démarrée : {cid[:8]} | step={cap['start_step']} | "
-        f"label={lbl_txt} | projet={proj_txt}"
+        f"mode={eff_mode} | label={lbl_txt} | projet={proj_txt}"
     )
     print(f"     État : {state_path}")
     return 0
@@ -288,6 +300,7 @@ def _cmd_add(args: argparse.Namespace) -> int:
             force=bool(args.force),
             update_sealed=bool(args.update_sealed),
             self_archiving=self_archiving,
+            session_mode="continuous" if getattr(args, "continuous", False) else None,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return _emit_error(args, str(exc))
@@ -347,6 +360,7 @@ def _cmd_archive(args: argparse.Namespace) -> int:
             force=bool(args.force),
             update_sealed=bool(args.update_sealed),
             self_archiving=self_archiving,
+            session_mode="continuous" if getattr(args, "continuous", False) else None,
         )
     except (FileNotFoundError, ValueError) as exc:
         return _emit_error(args, str(exc))
@@ -554,14 +568,37 @@ def _cmd_purge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_reopen(args: argparse.Namespace) -> int:
+    store_dir, history_path = resolve_store_paths(args.history, args.store)
+    session_mode = "continuous" if getattr(args, "continuous", False) else None
+    try:
+        res = reopen_session_metrics(args.target, store_dir=store_dir, history_path=history_path, session_mode=session_mode)
+    except (KeyError, ValueError) as exc:
+        return _emit_error(args, str(exc))
+    if args.json:
+        _emit_json({"ok": True, "action": "reopen", **res})
+    else:
+        lbl = res.get("label") or res["conversation_id"][:8]
+        print(f"[OK] Session rouverte : {lbl} ({res['conversation_id'][:8]}) | mode={res['session_mode']} | full={res['full_conversation']} | from_step={res['from_step']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
+    json_root = argparse.ArgumentParser(add_help=False)
+    json_root.add_argument("--json", action="store_true", default=False, help="Sortie structurée au format JSON.")
+    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Sortie structurée au format JSON.")
+    mode_parent = argparse.ArgumentParser(add_help=False)
+    mode_parent.add_argument("--continuous", "--no-phases", dest="continuous", action="store_true", help="Persiste session_mode='continuous' (sans phases séquentielles forcées).")
+
     parser = argparse.ArgumentParser(
         prog="cli.py",
+        parents=[json_root],
         description="Outil CLI de collecte, d'historisation et d'analyse des métriques de sessions Gravity.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_start = sub.add_parser("start", help="Démarre ou réinitialise une capture active pour une conversation.")
+    p_start = sub.add_parser("start", parents=[json_parent, mode_parent], help="Démarre ou réinitialise une capture active pour une conversation.")
     p_start.add_argument("cid", help="UUID ou préfixe unique de la conversation.")
     p_start.add_argument("-l", "--label", default="", help="Label lisible de la capture.")
     p_start.add_argument("--step", type=int, default=None, help="Step de départ explicite (défaut: max(step_index)+1 du transcript).")
@@ -569,10 +606,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--brain-dir", type=Path, default=default_brain_dir(), help="Répertoire des conversations.")
     p_start.add_argument("--store", type=Path, default=None, help="Dossier centralisé (défaut: $GRAVITY_METRICS_HOME > $GRAVITY_HOME/metrics > ~/.gemini/gravity/metrics).")
     p_start.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
-    p_start.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
     p_start.set_defaults(func=_cmd_start)
 
-    p_add = sub.add_parser("add", help="Ajoute et enregistre une session Gravity dans l'historique.")
+    p_add = sub.add_parser("add", parents=[json_parent, mode_parent], help="Ajoute et enregistre une session Gravity dans l'historique.")
     p_add.add_argument("conversation_id", nargs="?", default=None, help="UUID (ou préfixe) de la conversation (optionnel).")
     p_add.add_argument("-l", "--label", default="", help="Label lisible de la session.")
     p_add.add_argument("-n", "--note", default="", help="Note libre sur le changement testé.")
@@ -587,40 +623,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--store", type=Path, default=None, help="Dossier centralisé (défaut: $GRAVITY_METRICS_HOME > $GRAVITY_HOME/metrics > ~/.gemini/gravity/metrics).")
     p_add.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
     p_add.add_argument("--summary-only", action="store_true", help="N'écrit que dans l'historique global (sans fichiers reports/).")
-    p_add.add_argument(
-        "--update",
-        "--update-sealed",
-        dest="update_sealed",
-        action="store_true",
-        help="Met à jour une fenêtre déjà enregistrée.",
-    )
+    p_add.add_argument("--update", "--update-sealed", dest="update_sealed", action="store_true", help="Met à jour une fenêtre déjà enregistrée.")
     p_add.add_argument("--force", action="store_true", help="Autorise l'écrasement d'un enregistrement existant.")
-    p_add.add_argument(
-        "--self-recording",
-        "--self-archiving",
-        dest="self_archiving",
-        action="store_true",
-        help="Indique un auto-enregistrement depuis la session racine active (clean_termination=True).",
-    )
-    p_add.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
+    p_add.add_argument("--self-recording", "--self-archiving", dest="self_archiving", action="store_true", help="Indique un auto-enregistrement depuis la session racine active (clean_termination=True).")
     p_add.set_defaults(func=_cmd_add)
 
-    p_arch = sub.add_parser(
-        "record",
-        aliases=["archive"],
-        help="Analyse et enregistre a posteriori une session Gravity par UUID ou préfixe.",
-    )
+    p_arch = sub.add_parser("record", aliases=["archive"], parents=[json_parent, mode_parent], help="Analyse et enregistre a posteriori une session Gravity par UUID ou préfixe.")
     p_arch.add_argument("target", help="UUID ou préfixe unique de la conversation.")
     p_arch.add_argument("-l", "--label", default="", help="Label lisible de la session (auto-généré si omis).")
     p_arch.add_argument("-n", "--note", default="", help="Note libre sur le changement testé.")
     p_arch.add_argument("--gravity-window", action="store_true", default=True, help="Mesure la fenêtre Gravity (défaut).")
     p_arch.add_argument("--full", action="store_true", help="Mesure l'ensemble de la conversation.")
-    p_arch.add_argument(
-        "--from-step",
-        type=int,
-        default=None,
-        help="Borne inférieure explicite de step_index (>= 0, incompatible avec --full).",
-    )
+    p_arch.add_argument("--from-step", type=int, default=None, help="Borne inférieure explicite de step_index (>= 0, incompatible avec --full).")
     p_arch.add_argument("--workspace", type=Path, default=None, help="Workspace projet pour lire nom et profil Gravity.")
     p_arch.add_argument("--profile", default="2026_nov_standard", help="Profil tarifaire.")
     p_arch.add_argument("--brain-dir", type=Path, default=default_brain_dir(), help="Répertoire des conversations.")
@@ -628,112 +642,78 @@ def build_parser() -> argparse.ArgumentParser:
     p_arch.add_argument("--store", type=Path, default=None, help="Dossier centralisé.")
     p_arch.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
     p_arch.add_argument("--summary-only", action="store_true", help="N'écrit que dans l'historique global.")
-    p_arch.add_argument(
-        "--update",
-        "--update-sealed",
-        dest="update_sealed",
-        action="store_true",
-        help="Met à jour une fenêtre déjà enregistrée.",
-    )
+    p_arch.add_argument("--update", "--update-sealed", dest="update_sealed", action="store_true", help="Met à jour une fenêtre déjà enregistrée.")
     p_arch.add_argument("--force", action="store_true", help="Autorise le ré-enregistrement d'une session existante.")
-    p_arch.add_argument(
-        "--self-recording",
-        "--self-archiving",
-        dest="self_archiving",
-        action="store_true",
-        help="Indique un auto-enregistrement depuis la session racine active (clean_termination=True).",
-    )
-    p_arch.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
+    p_arch.add_argument("--self-recording", "--self-archiving", dest="self_archiving", action="store_true", help="Indique un auto-enregistrement depuis la session racine active (clean_termination=True).")
     p_arch.set_defaults(func=_cmd_archive)
 
-    p_pend = sub.add_parser("pending", help="Liste les sessions Gravity racines non encore enregistrées (zéro écriture).")
+    p_pend = sub.add_parser("pending", parents=[json_parent], help="Liste les sessions Gravity racines non encore enregistrées (zéro écriture).")
     p_pend.add_argument("--brain-dir", type=Path, default=default_brain_dir(), help="Répertoire des conversations.")
     p_pend.add_argument("--store", type=Path, default=None, help="Dossier centralisé.")
     p_pend.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
     p_pend.add_argument("--all", action="store_true", help="Inclut aussi les sessions consultatives sans outil de travail.")
-    p_pend.add_argument("--json", action="store_true", help="Affiche la liste au format JSON.")
     p_pend.set_defaults(func=_cmd_pending)
 
-    p_list = sub.add_parser("list", help="Affiche la liste historique des sessions enregistrées.")
+    p_list = sub.add_parser("list", parents=[json_parent], help="Affiche la liste historique des sessions enregistrées.")
     p_list.add_argument("--store", type=Path, default=None, help="Dossier centralisé (défaut: $GRAVITY_METRICS_HOME > $GRAVITY_HOME/metrics > ~/.gemini/gravity/metrics).")
     p_list.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
     p_list.add_argument("--regen", action="store_true", help="Régénère METRICS.md.")
-    p_list.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
     p_list.set_defaults(func=_cmd_list)
 
-    p_insp = sub.add_parser("inspect", help="Affiche le détail complet d'une session.")
+    p_insp = sub.add_parser("inspect", parents=[json_parent], help="Affiche le détail complet d'une session.")
     p_insp.add_argument("target", help="Label ou UUID (ou préfixe d'UUID) de la session.")
     p_insp.add_argument("--profile", default="2026_nov_standard", help="Profil tarifaire.")
     p_insp.add_argument("--brain-dir", type=Path, default=default_brain_dir(), help="Répertoire des conversations.")
     p_insp.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG_PATH, help="Catalogue tarifaire JSON.")
     p_insp.add_argument("--store", type=Path, default=None, help="Dossier centralisé (défaut: $GRAVITY_METRICS_HOME > $GRAVITY_HOME/metrics > ~/.gemini/gravity/metrics).")
     p_insp.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
-    p_insp.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
     p_insp.set_defaults(func=_cmd_inspect)
 
-    p_rm = sub.add_parser("remove", help="Retire une session de l'historique.")
+    p_rm = sub.add_parser("remove", parents=[json_parent], help="Retire une session de l'historique.")
     p_rm.add_argument("target", help="Label ou UUID (ou préfixe) de la session.")
     p_rm.add_argument("--store", type=Path, default=None, help="Dossier centralisé (défaut: $GRAVITY_METRICS_HOME > $GRAVITY_HOME/metrics > ~/.gemini/gravity/metrics).")
     p_rm.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
-    p_rm.add_argument(
-        "--purge-reports",
-        "--purge-details",
-        dest="purge_reports",
-        action="store_true",
-        help="Supprime aussi les rapports détaillés dans reports/.",
-    )
-    p_rm.add_argument(
-        "--purge-state",
-        action="store_true",
-        help="Purge aussi les états lifecycle orphelins (active_captures, ignored, session_meta).",
-    )
-    p_rm.add_argument(
-        "--if-exists",
-        action="store_true",
-        help="Ne lève pas d'erreur si la session est déjà absente (idempotent).",
-    )
-    p_rm.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
+    p_rm.add_argument("--purge-reports", "--purge-details", dest="purge_reports", action="store_true", help="Supprime aussi les rapports détaillés dans reports/.")
+    p_rm.add_argument("--purge-state", action="store_true", help="Purge aussi les états lifecycle orphelins (active_captures, ignored, session_meta).")
+    p_rm.add_argument("--if-exists", action="store_true", help="Ne lève pas d'erreur si la session est déjà absente (idempotent).")
     p_rm.set_defaults(func=_cmd_remove)
 
-    p_meta = sub.add_parser("update-meta", help="Met à jour label, projet ou note d'une session enregistrée.")
+    p_reopen = sub.add_parser("reopen", parents=[json_parent, mode_parent], help="Rouvre une session archivée en capture active.")
+    p_reopen.add_argument("target", help="Label, detail_slug, UUID ou préfixe unique de la session.")
+    p_reopen.add_argument("--store", type=Path, default=None, help="Dossier centralisé.")
+    p_reopen.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
+    p_reopen.set_defaults(func=_cmd_reopen)
+
+    p_meta = sub.add_parser("update-meta", parents=[json_parent], help="Met à jour label, projet ou note d'une session enregistrée.")
     p_meta.add_argument("target", help="Label ou UUID (ou préfixe) de la session.")
     p_meta.add_argument("-l", "--label", default=None, help="Nouveau label.")
     p_meta.add_argument("-p", "--project", default=None, help="Nouveau projet.")
     p_meta.add_argument("-n", "--note", default=None, help="Nouvelle note.")
     p_meta.add_argument("--store", type=Path, default=None, help="Dossier centralisé.")
     p_meta.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
-    p_meta.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
     p_meta.set_defaults(func=_cmd_update_meta)
 
-    p_ign = sub.add_parser("ignore", help="Masque une session en attente dans ignored.json.")
+    p_ign = sub.add_parser("ignore", parents=[json_parent], help="Masque une session en attente dans ignored.json.")
     p_ign.add_argument("target", help="UUID ou préfixe unique de la conversation.")
     p_ign.add_argument("-r", "--reason", default="", help="Raison du masquage.")
     p_ign.add_argument("--brain-dir", type=Path, default=default_brain_dir(), help="Répertoire des conversations.")
     p_ign.add_argument("--store", type=Path, default=None, help="Dossier centralisé.")
     p_ign.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
-    p_ign.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
     p_ign.set_defaults(func=_cmd_ignore)
 
-    p_unign = sub.add_parser("unignore", help="Restaure une session masquée depuis ignored.json.")
+    p_unign = sub.add_parser("unignore", parents=[json_parent], help="Restaure une session masquée depuis ignored.json.")
     p_unign.add_argument("target", help="UUID ou préfixe unique de la conversation.")
     p_unign.add_argument("--brain-dir", type=Path, default=default_brain_dir(), help="Répertoire des conversations.")
     p_unign.add_argument("--store", type=Path, default=None, help="Dossier centralisé.")
     p_unign.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
-    p_unign.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
     p_unign.set_defaults(func=_cmd_unignore)
 
-    p_purge = sub.add_parser("purge", help="Purge atomiquement les données métriques ciblées avec watermark anti-résurrection.")
-    p_purge.add_argument(
-        "--scope",
-        choices=("all", "history", "pending", "ignored"),
-        default="all",
-        help="Portée de purge : all (défaut), history, pending ou ignored.",
-    )
+    p_purge = sub.add_parser("purge", parents=[json_parent], help="Purge atomiquement les données métriques ciblées avec watermark anti-résurrection.")
+    p_purge.add_argument("--scope", choices=("all", "history", "pending", "ignored"), default="all", help="Portée de purge : all (défaut), history, pending ou ignored.")
     p_purge.add_argument("--confirm", "--yes", "-y", dest="confirm", action="store_true", help="Confirme explicitement la purge (requis).")
     p_purge.add_argument("--brain-dir", type=Path, default=default_brain_dir(), help="Répertoire des conversations.")
     p_purge.add_argument("--store", type=Path, default=None, help="Dossier centralisé.")
     p_purge.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
-    p_purge.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
     p_purge.set_defaults(func=_cmd_purge)
 
     return parser

@@ -29,9 +29,9 @@ from metrics import (  # noqa: E402
     load_active_captures, load_ignored_sessions, load_session_meta, read_audit,
     resolve_conversation_id_in_brain, resolve_store_paths, slugify_label, unignore_session, update_session_metadata,
 )
-from metrics.lifecycle import PURGE_STATE_FILENAME, load_purge_state  # noqa: E402
+from metrics.lifecycle import PURGE_STATE_FILENAME, load_purge_state, normalize_session_mode  # noqa: E402
 from metrics.pricing import build_analytics, extract_record_tokens, safe_int  # noqa: E402
-from metrics.store import PURGE_SCOPES, apply_purge  # noqa: E402
+from metrics.store import PURGE_SCOPES, apply_purge, reopen_session_metrics  # noqa: E402
 
 DEFAULT_LIMIT, MAX_LIMIT, MAX_PAYLOAD_BYTES, MAX_AGENTS_IN_DETAIL = 100, 500, 450_000, 200
 _HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,}(?:-[0-9a-fA-F]{0,4}){0,4}$")
@@ -127,6 +127,7 @@ def _load_history_ro(history_path: Path, warnings: List[str]) -> List[Dict[str, 
             continue
         rec = dict(obj)
         rec["status"] = str(rec.get("status") or "archived")
+        rec["session_mode"] = normalize_session_mode(rec.get("session_mode"))
         if rec.get("bridge_children_count") is None:
             rec["bridge_children_count"] = 0
         if not rec.get("detail_slug"):
@@ -317,6 +318,7 @@ def _derive_pending_states_ro(
             "ignored_reason": str((ign or {}).get("reason") or lp.get("ignored_reason") or ""),
             "ignored_at": str((ign or {}).get("ignored_at") or lp.get("ignored_at") or ""),
             "window_mode": str(lp.get("window_mode") or hist_a.get("window_mode") or ""),
+            "session_mode": normalize_session_mode((cap or {}).get("session_mode") or meta.get("session_mode") or hist_a.get("session_mode") or lp.get("session_mode")),
             "current_phase": str(lp.get("current_phase") or hist_a.get("current_phase") or ""),
             "milestones": dict(lp["milestones"]) if isinstance(lp.get("milestones"), dict) else (dict(hist_a["milestones"]) if isinstance(hist_a.get("milestones"), dict) else None),
             "llm_calls": int(lp.get("llm_calls") or hist_a.get("llm_calls") or 0),
@@ -582,6 +584,7 @@ def run_action(action: str, params: Dict[str, Any], *, m_home: Path, brain_dir: 
     store_dir, history_path = resolve_store_paths(store_dir=m_home)
     target = str(params.get("target") or params.get("conversation_id") or params.get("slug") or params.get("detail_slug") or "").strip()
     try:
+        s_mode = "continuous" if (params.get("continuous") or params.get("no_phases")) else (str(params["session_mode"]).strip().lower() if params.get("session_mode") is not None else None)
         if clean_act in ("record", "archive", "update"):
             cid_target = str(params.get("conversation_id") or target).strip()
             if not cid_target:
@@ -598,10 +601,14 @@ def run_action(action: str, params: Dict[str, Any], *, m_home: Path, brain_dir: 
                 label=str(params.get("label") or "").strip(), note=str(params.get("note") or "").strip(),
                 gravity_window=not full, full_conversation=full, from_step=from_step, project=proj,
                 force=bool(params.get("force", False)), update_sealed=(clean_act == "update" or bool(params.get("update", False))), detail_slug=slug_hint,
+                session_mode=s_mode,
             )
             already = bool(saved_rec.get("already_archived"))
             msg = f"Session '{saved_rec.get('label')}' déjà enregistrée." if already else f"Session '{saved_rec.get('label')}' enregistrée."
             return {"ok": True, "action": clean_act, "conversation_id": saved_rec.get("conversation_id"), "detail_slug": saved_rec.get("detail_slug", ""), "already_archived": already, "record": saved_rec, "message": msg}
+        if clean_act == "reopen":
+            res = reopen_session_metrics(target, store_dir=store_dir, history_path=history_path, session_mode=s_mode)
+            return {"ok": True, "action": clean_act, **res, "message": f"Session '{res.get('label') or res['conversation_id'][:8]}' rouverte en capture active."}
         if clean_act == "update-meta":
             updated_rec, _ = update_session_metadata(
                 target, store_dir=store_dir, history_path=history_path,

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Cycle de vie `reopen`, mode `session_mode` (`cycle` | `continuous`) & `--json` global CLI (`TASK-UX-26`):**
+  - Ajouté `SESSION_MODES`, `normalize_session_mode` et `reopen_active_capture` dans `plugin/metrics/lifecycle.py`, ainsi que la persistance `session_mode` (`"cycle"` par défaut rétrocompatible) dans `load_session_meta`, `record_session_meta`, `load_active_captures` et `start_active_capture`.
+  - Ajouté `reopen_session_metrics` dans `plugin/metrics/store.py` (conversion atomique `history.jsonl` → `active_captures.json` en préservant `from_step`, `label`, `project`, `full_conversation`, `note` et `session_mode`, avec garde-fou anti-conflit si une capture active existe déjà sur le même `conversation_id`), et propagé `session_mode` dans `record_session_metrics` / `archive_conversation`.
+  - Mis à jour `plugin/scripts/cli.py` pour accepter `--json` globalement avant et après chaque sous-commande via `parent_parser`, ajouté la sous-commande `reopen <target> [--continuous|--no-phases] [--json]` et les drapeaux `--continuous` / `--no-phases` sur `start`, `add`, `record` et `reopen`.
+  - Exposé l'action SPI-1 `reopen` (et `session_mode` sur `records`, `pending_sessions`, `ignored_sessions`, `live-meta`) dans `plugin/scripts/dashboard_provider.py` (`< 800` lignes) et `plugin/config/module.json`, avec couverture complète dans `tests/test_reopen_and_cli.py`.
+
 ### Fixed
 - **Verrouillage Cas B `4_phases` & ancrage `/gravity-workflow` en `Production` (`TASK-UX-18`):**
   - Durci `is_architect = is_gravity and clean_prompt.lower().startswith("/gravity-architect")` (excluant `/gravity-architect` nu/consultatif) et exposé `"is_workflow": is_gravity and clean_prompt.lower().startswith("/gravity-workflow")` sur `USER_INPUT` dans `plugin/metrics/transcript_index.py::_get_transcript_index` (`< 800` lignes).

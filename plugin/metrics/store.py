@@ -41,9 +41,12 @@ from .lifecycle import (
     load_active_captures,
     load_ignored_sessions,
     load_session_meta,
+    normalize_session_mode,
     pop_active_capture,
     purge_lifecycle_state,
+    record_session_meta,
     record_suppressed_cid,
+    reopen_active_capture,
     unignore_session,
 )
 from .markdown_report import render_session_detail_markdown
@@ -197,9 +200,12 @@ def record_session_metrics(
     metrics: Dict[str, Any], *, store_dir: Path, history_path: Path, label: str = "",
     note: str = "", summary_only: bool = False, auto_label: bool = False,
     force: bool = False, update_sealed: bool = False, self_archiving: bool = False,
+    session_mode: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Enregistre/archive une session de manière immuable sous verrou dans `history.jsonl`."""
     _ = self_archiving
+    has_explicit_mode = session_mode is not None and (not isinstance(session_mode, str) or bool(session_mode.strip()))
+    explicit_mode = normalize_session_mode(session_mode, strict=True) if has_explicit_mode else None
     explicit_label = label.strip()
     metrics_to_write = dict(metrics)
 
@@ -218,11 +224,22 @@ def record_session_metrics(
             ret["already_archived"] = True
             return ret, records
 
+        active_cap = load_active_captures(store_dir).get(cid) if cid else None
+        meta_entry = load_session_meta(store_dir).get(cid) if cid else None
+        eff_mode = explicit_mode or normalize_session_mode(
+            metrics_to_write.get("session_mode")
+            or (active_cap.get("session_mode") if isinstance(active_cap, dict) else None)
+            or (existing.get("session_mode") if isinstance(existing, dict) else None)
+            or (meta_entry.get("session_mode") if isinstance(meta_entry, dict) else None)
+        )
+
         harmonized_proj = _harmonize_project_name(str(metrics_to_write.get("project") or ""), records)
         if not harmonized_proj and existing is not None and existing.get("project"):
             harmonized_proj = _harmonize_project_name(str(existing["project"]), records)
         metrics_to_write["project"] = harmonized_proj
         metrics["project"] = harmonized_proj
+        metrics_to_write["session_mode"] = eff_mode
+        metrics["session_mode"] = eff_mode
         if explicit_label:
             resolved_label = explicit_label
         elif existing is not None and existing.get("label"):
@@ -256,6 +273,7 @@ def record_session_metrics(
             metrics["milestones"] = metrics_to_write["milestones"]
 
         rec = to_session_record(metrics_to_write, label=resolved_label, note=resolved_note)
+        rec["session_mode"] = eff_mode
         updated = upsert_session(records, rec)
         save_history(history_path, updated)
         regenerate_views(store_dir, updated)
@@ -271,6 +289,8 @@ def record_session_metrics(
             pop_active_capture(cid, store_dir=store_dir)
             unignore_session(cid, store_dir=store_dir)
             clear_suppressed_cid(cid, store_dir=store_dir)
+            if isinstance(meta_entry, dict) or eff_mode == "continuous":
+                record_session_meta(cid, project=harmonized_proj, session_mode=eff_mode, store_dir=store_dir)
         _publish_session_metrics_signal(store_dir, updated, rec)
 
     saved_rec = next(
@@ -287,10 +307,13 @@ def archive_conversation(
     full_conversation: bool = False, from_step: Optional[int] = None,
     project: str = "", gravity_profile: str = "", summary_only: bool = False,
     force: bool = False, update_sealed: bool = False, self_archiving: bool = False,
-    detail_slug: str = "",
+    detail_slug: str = "", session_mode: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
     """Résout un UUID ou préfixe, collecte la session et l'enregistre avec garde-fous."""
+    has_explicit_mode = session_mode is not None and (not isinstance(session_mode, str) or bool(session_mode.strip()))
+    explicit_mode = normalize_session_mode(session_mode, strict=True) if has_explicit_mode else None
     eff_from_step, eff_full, eff_label, eff_project = from_step, bool(full_conversation), label, project
+    eff_note = note
     eff_slug = str(detail_slug or "").strip()
     matched_hist: Optional[Dict[str, Any]] = None
     try:
@@ -352,15 +375,21 @@ def archive_conversation(
         if u_existing is not None:
             eff_from_step, eff_full, eff_label, eff_project = u_from, u_full, u_label, u_proj
 
-    if not eff_full and eff_from_step is None:
-        active_cap = load_active_captures(store_dir).get(cid)
-        if isinstance(active_cap, dict):
-            if isinstance(active_cap.get("start_step"), int):
+    active_cap = load_active_captures(store_dir).get(cid)
+    if isinstance(active_cap, dict):
+        if not eff_full and eff_from_step is None:
+            if active_cap.get("full_conversation") is True:
+                eff_full = True
+            elif isinstance(active_cap.get("from_step"), int) and not isinstance(active_cap.get("from_step"), bool):
+                eff_from_step = active_cap["from_step"]
+            elif isinstance(active_cap.get("start_step"), int) and not isinstance(active_cap.get("start_step"), bool):
                 eff_from_step = active_cap["start_step"]
-            if not eff_label.strip() and active_cap.get("label"):
-                eff_label = str(active_cap["label"]).strip()
-            if not eff_project.strip() and active_cap.get("project"):
-                eff_project = str(active_cap["project"]).strip()
+        if not eff_label.strip() and active_cap.get("label"):
+            eff_label = str(active_cap["label"]).strip()
+        if not eff_project.strip() and active_cap.get("project"):
+            eff_project = str(active_cap["project"]).strip()
+        if not eff_note.strip() and active_cap.get("note"):
+            eff_note = str(active_cap["note"]).strip()
 
     if update_sealed and not eff_full and eff_from_step is None:
         eff_from_step, eff_full, eff_label, eff_project, _ = resolve_sealed_update_target(
@@ -368,6 +397,11 @@ def archive_conversation(
             from_step=eff_from_step, full_conversation=eff_full, transcript_path=tpath,
         )
 
+    eff_mode = explicit_mode or normalize_session_mode(
+        (matched_hist.get("session_mode") if matched_hist is not None else None)
+        or (active_cap.get("session_mode") if isinstance(active_cap, dict) else None)
+        or (load_session_meta(store_dir).get(cid) or {}).get("session_mode")
+    )
     metrics = collect_run_metrics(
         root_id=cid, brain_dir=brain_dir, pricing_catalog_path=catalog_path,
         pricing_profile=pricing_profile, label=eff_label,
@@ -378,8 +412,9 @@ def archive_conversation(
     )
     saved_rec, records = record_session_metrics(
         metrics, store_dir=store_dir, history_path=history_path, label=eff_label,
-        note=note, summary_only=summary_only, auto_label=not bool(eff_label.strip()),
+        note=eff_note, summary_only=summary_only, auto_label=not bool(eff_label.strip()),
         force=force, update_sealed=update_sealed, self_archiving=self_archiving,
+        session_mode=eff_mode,
     )
     return saved_rec, records, metrics
 
@@ -627,3 +662,77 @@ def apply_remove(
             "cleaned_sources": cleaned_sources,
         }
         return synthetic_rec, len(records)
+
+
+def reopen_session_metrics(
+    target: str,
+    *,
+    store_dir: Optional[Path] = None,
+    history_path: Optional[Path] = None,
+    session_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Reconvertit une session archivée en capture active atomiquement sans perte de contexte."""
+    clean_target = str(target or "").strip()
+    if not clean_target:
+        raise KeyError("Clé de session vide.")
+    has_explicit_mode = session_mode is not None and (not isinstance(session_mode, str) or bool(session_mode.strip()))
+    explicit_mode = normalize_session_mode(session_mode, strict=True) if has_explicit_mode else None
+    s_dir, h_path = resolve_store_paths(history_path=history_path, store_dir=store_dir)
+
+    with history_lock(h_path):
+        records = load_history(h_path)
+        if not records:
+            raise ValueError("Historique vide.")
+        idx = resolve_session_index(records, clean_target)
+        target_rec = dict(records[idx])
+        status = str(target_rec.get("status") or "archived").strip().lower()
+        if status != "archived":
+            raise ValueError(f"Session {clean_target!r} n'est pas archivée (status={status!r}).")
+        cid = str(target_rec.get("conversation_id") or "").strip()
+        if not cid:
+            raise ValueError(f"Session {clean_target!r} sans conversation_id.")
+
+        raw_step = target_rec.get("window_start_step")
+        has_int_step = isinstance(raw_step, int) and not isinstance(raw_step, bool)
+        win_mode = str(target_rec.get("window_mode") or "").strip()
+        full_conv = (win_mode == "full_conversation" and not has_int_step) or (not has_int_step)
+        from_step = raw_step if has_int_step else None
+        label = str(target_rec.get("label") or "").strip()
+        project = str(target_rec.get("project") or "").strip()
+        note = str(target_rec.get("note") or "").strip()
+        meta_entry = load_session_meta(s_dir).get(cid) or {}
+        eff_mode = explicit_mode or normalize_session_mode(
+            target_rec.get("session_mode") or meta_entry.get("session_mode")
+        )
+
+        cap = reopen_active_capture(
+            cid,
+            from_step=from_step,
+            label=label,
+            project=project,
+            full_conversation=full_conv,
+            session_mode=eff_mode,
+            note=note,
+            started_at=str(target_rec.get("started_at") or ""),
+            window_mode=win_mode,
+            store_dir=s_dir,
+        )
+        if cid in load_session_meta(s_dir) or eff_mode == "continuous":
+            record_session_meta(cid, project=project, session_mode=eff_mode, store_dir=s_dir)
+
+        updated = [dict(r) for i, r in enumerate(records) if i != idx]
+        save_history(h_path, updated)
+        regenerate_views(s_dir, updated)
+        _refresh_or_remove_project_signal(s_dir, updated, project)
+
+    return {
+        "conversation_id": cid,
+        "label": label,
+        "project": project,
+        "from_step": from_step,
+        "full_conversation": full_conv,
+        "session_mode": eff_mode,
+        "capture": cap,
+        "reopened_record": target_rec,
+        "remaining": len(updated),
+    }
