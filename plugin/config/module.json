@@ -34,7 +34,8 @@
       "update-meta",
       "ignore",
       "unignore",
-      "remove"
+      "remove",
+      "purge"
     ]
   },
   "signals": {

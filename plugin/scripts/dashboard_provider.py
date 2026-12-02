@@ -29,7 +29,9 @@ from metrics import (  # noqa: E402
     load_active_captures, load_ignored_sessions, load_session_meta, read_audit,
     resolve_conversation_id_in_brain, resolve_store_paths, slugify_label, unignore_session, update_session_metadata,
 )
+from metrics.lifecycle import PURGE_STATE_FILENAME, load_purge_state  # noqa: E402
 from metrics.pricing import build_analytics, extract_record_tokens, safe_int  # noqa: E402
+from metrics.store import PURGE_SCOPES, apply_purge  # noqa: E402
 
 DEFAULT_LIMIT, MAX_LIMIT, MAX_PAYLOAD_BYTES, MAX_AGENTS_IN_DETAIL = 100, 500, 450_000, 200
 _HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,}(?:-[0-9a-fA-F]{0,4}){0,4}$")
@@ -316,10 +318,7 @@ def _derive_pending_states_ro(
             "ignored_at": str((ign or {}).get("ignored_at") or lp.get("ignored_at") or ""),
             "window_mode": str(lp.get("window_mode") or hist_a.get("window_mode") or ""),
             "current_phase": str(lp.get("current_phase") or hist_a.get("current_phase") or ""),
-            "milestones": (
-                dict(lp["milestones"]) if isinstance(lp.get("milestones"), dict)
-                else (dict(hist_a["milestones"]) if isinstance(hist_a.get("milestones"), dict) else None)
-            ),
+            "milestones": dict(lp["milestones"]) if isinstance(lp.get("milestones"), dict) else (dict(hist_a["milestones"]) if isinstance(hist_a.get("milestones"), dict) else None),
             "llm_calls": int(lp.get("llm_calls") or hist_a.get("llm_calls") or 0),
             "bridge_children_count": 0,
             "brain_exists": brain_exists,
@@ -406,32 +405,26 @@ def get_metrics_view(
 ) -> Dict[str, Any]:
     eff_limit, project_clean, q_clean = _clamp_limit(limit), project.strip(), q.strip()
     eff_brain = Path(brain_dir).expanduser().resolve() if brain_dir is not None else None
-    history_path, md_path = m_home / "data" / "history.jsonl", m_home / "METRICS.md"
+    history_path, md_path, purge_path = m_home / "data" / "history.jsonl", m_home / "METRICS.md", m_home / PURGE_STATE_FILENAME
     session_meta = load_session_meta(m_home)
     ws_dirs = _workspace_dirs_from_meta(session_meta)
     sig = _short_digest([
         str(m_home), str(eff_brain) if eff_brain is not None else "", project_clean.casefold(), eff_limit, q_clean.casefold(),
         _stat_token(history_path), _stat_token(m_home / "active_captures.json"),
         _stat_token(m_home / "ignored.json"), _stat_token(m_home / "session_meta.json"),
-        _stat_token(md_path), _stat_token(eff_brain), *_brain_stat_tokens(eff_brain), *_audit_stat_tokens(audits_dirs, ws_dirs),
+        _stat_token(purge_path), _stat_token(md_path), _stat_token(eff_brain), *_brain_stat_tokens(eff_brain), *_audit_stat_tokens(audits_dirs, ws_dirs),
     ])
     if since_signature and since_signature == sig:
         return {"changed": False, "unchanged": True, "signature": sig}
 
     warnings: List[str] = []
     all_records = _load_history_ro(history_path, warnings)
-    active_captures, ignored_map = load_active_captures(m_home), load_ignored_sessions(m_home)
-    audits_bundle = list_audits_bundle(
-        records=all_records, audits_dir=audits_dirs,
-        workspace_dirs=ws_dirs if audits_dirs is None else None, include_cwd=False,
-    )
+    active_captures, ignored_map, purge_state = load_active_captures(m_home), load_ignored_sessions(m_home), load_purge_state(m_home)
+    audits_bundle = list_audits_bundle(records=all_records, audits_dir=audits_dirs, workspace_dirs=ws_dirs if audits_dirs is None else None, include_cwd=False)
     proj_cf, q_cf = project_clean.casefold(), q_clean.casefold()
     _match_f = lambda item: (not proj_cf or str(item.get("project") or "").strip().casefold() == proj_cf) and _matches_query(item, q_cf)
     filtered = [r for r in all_records if _match_f(r)]
-    pending_raw, ignored_raw = _derive_pending_states_ro(
-        records=all_records, active_captures=active_captures, ignored_map=ignored_map,
-        session_meta=session_meta, brain_dir=eff_brain, m_home=m_home, history_path=history_path,
-    )
+    pending_raw, ignored_raw = _derive_pending_states_ro(records=all_records, active_captures=active_captures, ignored_map=ignored_map, session_meta=session_meta, brain_dir=eff_brain, m_home=m_home, history_path=history_path)
     pending_sessions = [p for p in pending_raw if _match_f(p)]
     ignored_sessions = [i for i in ignored_raw if _match_f(i)]
     audit_links = build_audit_links_by_session(audits_bundle["audits"])
@@ -449,7 +442,7 @@ def get_metrics_view(
         "active_captures": active_captures, "pending_sessions": pending_sessions, "ignored_sessions": ignored_sessions,
         "audits": audits_bundle["audits"], "index_audit": audits_bundle["index_audit"],
         "index_audits": audits_bundle["index_audits"], "audit_links_by_session": audit_links,
-        "warnings": warnings,
+        "purge_state": purge_state, "warnings": warnings,
     }
     return _enforce_payload_budget(payload, ("records", "audits", "pending_sessions", "ignored_sessions"))
 
@@ -558,10 +551,7 @@ def get_audit_detail_view(rel_path: str, *, m_home: Path, audits_dirs: Optional[
     records = _load_history_ro(m_home / "data" / "history.jsonl", warnings)
     ws_dirs = _workspace_dirs_from_meta(load_session_meta(m_home))
     try:
-        audit = read_audit(
-            validated, records=records, audits_dir=audits_dirs,
-            workspace_dirs=ws_dirs if audits_dirs is None else None, include_cwd=False,
-        )
+        audit = read_audit(validated, records=records, audits_dir=audits_dirs, workspace_dirs=ws_dirs if audits_dirs is None else None, include_cwd=False)
         return {"found": True, "path": validated, **audit, "warnings": warnings}
     except (ValueError, FileNotFoundError, OSError) as exc:
         return {"found": False, "path": validated, "error": str(exc), "warnings": warnings}
@@ -607,8 +597,7 @@ def run_action(action: str, params: Dict[str, Any], *, m_home: Path, brain_dir: 
                 catalog_path=PLUGIN_ROOT / "config" / "pricing_catalog.json",
                 label=str(params.get("label") or "").strip(), note=str(params.get("note") or "").strip(),
                 gravity_window=not full, full_conversation=full, from_step=from_step, project=proj,
-                force=bool(params.get("force", False)), update_sealed=(clean_act == "update" or bool(params.get("update", False))),
-                detail_slug=slug_hint,
+                force=bool(params.get("force", False)), update_sealed=(clean_act == "update" or bool(params.get("update", False))), detail_slug=slug_hint,
             )
             already = bool(saved_rec.get("already_archived"))
             msg = f"Session '{saved_rec.get('label')}' déjà enregistrée." if already else f"Session '{saved_rec.get('label')}' enregistrée."
@@ -629,17 +618,21 @@ def run_action(action: str, params: Dict[str, Any], *, m_home: Path, brain_dir: 
             return {"ok": True, "action": clean_act, "conversation_id": cid, "removed": unignore_session(cid, store_dir=store_dir), "message": f"Session '{cid[:8]}' restaurée."}
         if clean_act == "remove":
             removed_rec, remaining = apply_remove(
-                target, store_dir=store_dir, history_path=history_path,
-                conversation_id=str(params.get("conversation_id") or "").strip(),
+                target, store_dir=store_dir, history_path=history_path, conversation_id=str(params.get("conversation_id") or "").strip(),
                 purge_reports=bool(params.get("purge_reports", True)), purge_state=True, if_exists=True,
             )
-            already_absent = bool(removed_rec.get("already_absent", False))
-            lbl = removed_rec.get("label") or target
+            already_absent, lbl = bool(removed_rec.get("already_absent", False)), removed_rec.get("label") or target
             msg = f"Session '{lbl}' déjà absente." if already_absent else f"Session '{lbl}' supprimée."
-            return {
-                "ok": True, "action": clean_act, "removed": removed_rec, "remaining": remaining,
-                "already_absent": already_absent, "cleaned_sources": dict(removed_rec.get("cleaned_sources") or {}), "message": msg,
-            }
+            return {"ok": True, "action": clean_act, "removed": removed_rec, "remaining": remaining, "already_absent": already_absent, "cleaned_sources": dict(removed_rec.get("cleaned_sources") or {}), "message": msg}
+        if clean_act == "purge":
+            if params.get("confirm") is not True:
+                raise ValueError("Confirmation (--confirm) is required for purge.")
+            raw_scope = params.get("scope")
+            scope = raw_scope.strip().lower() if isinstance(raw_scope, str) else ""
+            if scope not in PURGE_SCOPES:
+                raise ValueError(f"Invalid purge scope {raw_scope!r} (expected: {', '.join(PURGE_SCOPES)}).")
+            res = apply_purge(scope, store_dir=store_dir, brain_dir=brain_dir, history_path=history_path)
+            return {"ok": True, "action": clean_act, **res, "message": f"Purge '{scope}' effectuée."}
         raise ValueError(f"Unsupported action: {action!r}")
     except (FileNotFoundError, KeyError, ValueError, RuntimeError, TimeoutError) as exc:
         return {"ok": False, "action": clean_act, "error": str(exc), "message": str(exc)}
@@ -702,15 +695,18 @@ def get_health_view(*, m_home: Path, raw_m_home: Optional[Path] = None) -> Dict[
 
 def get_live_meta_view(*, m_home: Path, since_signature: str = "", raw_m_home: Optional[Path] = None) -> Dict[str, Any]:
     """Retourne `active_captures`, `session_meta` (worktrees filtrés) et index léger `recorded_by_cid`/`recent_archived` en RO strict."""
-    cap_path, meta_path, hist_path = m_home / "active_captures.json", m_home / "session_meta.json", m_home / "data" / "history.jsonl"
-    sig = _short_digest([str(m_home), _stat_token(cap_path), _stat_token(meta_path), _stat_token(hist_path)])
+    cap_path, meta_path, hist_path, purge_path = m_home / "active_captures.json", m_home / "session_meta.json", m_home / "data" / "history.jsonl", m_home / PURGE_STATE_FILENAME
+    sig_parts: List[Any] = [str(m_home), _stat_token(cap_path), _stat_token(meta_path), _stat_token(hist_path)]
+    if purge_path.exists() or _path_safety.is_symlink_or_junction(purge_path):
+        sig_parts.append(_stat_token(purge_path))
+    sig = _short_digest(sig_parts)
     if since_signature and since_signature == sig:
         return {"ok": True, "changed": False, "unchanged": True, "signature": sig}
 
     warnings: List[str] = []
     if (sym_home := next((p for p in (raw_m_home, m_home) if p is not None and _path_safety.is_symlink_or_junction(p)), None)) is not None:
         warnings.append(f"Refused symlink or junction: {sym_home.name}.")
-        return {"ok": True, "changed": True, "unchanged": False, "active_captures": {}, "session_meta": {}, "recorded_by_cid": {}, "recent_archived": [], "signature": sig, "warnings": warnings}
+        return {"ok": True, "changed": True, "unchanged": False, "active_captures": {}, "session_meta": {}, "recorded_by_cid": {}, "recent_archived": [], "cleared_before": None, "cleared_before_epoch": None, "suppressed_cids": {}, "signature": sig, "warnings": warnings}
 
     def _load_map_ro(path: Path, key: str) -> Dict[str, Dict[str, Any]]:
         if _path_safety.is_symlink_or_junction(path):
@@ -727,10 +723,16 @@ def get_live_meta_view(*, m_home: Path, since_signature: str = "", raw_m_home: O
     active_captures = _load_map_ro(cap_path, "captures")
     session_meta = {cid: meta for cid, meta in _load_map_ro(meta_path, "sessions").items() if not _tr_reader.is_worktree_path(str(meta.get("cwd") or ""))}
     recorded_by_cid, recent_archived = build_recorded_index(_load_history_ro(hist_path, warnings))
+    if _path_safety.is_symlink_or_junction(purge_path):
+        warnings.append(f"Refused symlink or junction: {purge_path.name}.")
+        purge_state: Dict[str, Any] = {"cleared_before": None, "cleared_before_epoch": None, "suppressed_cids": {}}
+    else:
+        purge_state = load_purge_state(m_home)
     return {
         "ok": True, "changed": True, "unchanged": False, "active_captures": active_captures,
         "session_meta": session_meta, "recorded_by_cid": recorded_by_cid, "recent_archived": recent_archived,
-        "signature": sig, "warnings": warnings,
+        "cleared_before": purge_state.get("cleared_before"), "cleared_before_epoch": purge_state.get("cleared_before_epoch"),
+        "suppressed_cids": purge_state.get("suppressed_cids") or {}, "signature": sig, "warnings": warnings,
     }
 
 
@@ -738,50 +740,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _hook_rt.configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Gravity Metrics SPI-1 dashboard provider")
     for name, kw in (
-        ("--view", {"default": ""}), ("--since-signature", {"default": ""}),
-        ("--project", {"default": None}), ("--limit", {"type": int, "default": None}),
-        ("--q", {"default": None}), ("--target", {"default": None}), ("--path", {"default": None}),
-        ("--action", {"default": ""}), ("--payload", {"default": ""}),
-        ("--metrics-home", {"default": None}), ("--gravity-home", {"default": None}),
-        ("--brain-dir", {"default": None}), ("--json", {"action": "store_true"}),
+        ("--view", {"default": ""}), ("--since-signature", {"default": ""}), ("--project", {"default": None}),
+        ("--limit", {"type": int, "default": None}), ("--q", {"default": None}), ("--target", {"default": None}),
+        ("--path", {"default": None}), ("--action", {"default": ""}), ("--scope", {"default": None}),
+        ("--confirm", {"action": "store_true"}), ("--payload", {"default": ""}), ("--metrics-home", {"default": None}),
+        ("--gravity-home", {"default": None}), ("--brain-dir", {"default": None}), ("--json", {"action": "store_true"}),
     ):
         parser.add_argument(name, **kw)
     args = parser.parse_args(argv)
     params, ctx = _read_request_payload(args.payload)
-    raw_m_home = _raw_metrics_home(
-        metrics_home=args.metrics_home or (str(ctx["metrics_home"]) if ctx.get("metrics_home") else None),
-        gravity_home=args.gravity_home or (str(ctx["gravity_home"]) if ctx.get("gravity_home") else None),
-    )
+    raw_m_home = _raw_metrics_home(metrics_home=args.metrics_home or (str(ctx["metrics_home"]) if ctx.get("metrics_home") else None), gravity_home=args.gravity_home or (str(ctx["gravity_home"]) if ctx.get("gravity_home") else None))
     m_home = raw_m_home.resolve()
-    brain_dir = (
-        Path(args.brain_dir).expanduser().resolve() if args.brain_dir
-        else (Path(str(ctx["brain_dir"])).expanduser().resolve() if ctx.get("brain_dir") else default_brain_dir())
-    )
+    brain_dir = Path(args.brain_dir).expanduser().resolve() if args.brain_dir else (Path(str(ctx["brain_dir"])).expanduser().resolve() if ctx.get("brain_dir") else default_brain_dir())
     audits_dirs = _coerce_audits_dirs(ctx.get("audits_dirs"))
 
     if args.action:
         if args.target is not None:
             params["target"] = args.target
+        if args.scope is not None:
+            params["scope"] = args.scope
+        if args.confirm:
+            params["confirm"] = True
         out = run_action(args.action, params, m_home=m_home, brain_dir=brain_dir)
     elif args.view == "health":
         out = get_health_view(m_home=m_home, raw_m_home=raw_m_home)
     elif args.view == "live-meta":
-        out = get_live_meta_view(
-            m_home=m_home,
-            since_signature=args.since_signature or str(params.get("since_signature") or ""),
-            raw_m_home=raw_m_home,
-        )
+        out = get_live_meta_view(m_home=m_home, since_signature=args.since_signature or str(params.get("since_signature") or ""), raw_m_home=raw_m_home)
     elif args.view == "session-detail":
         out = get_session_detail_view(args.target if args.target is not None else str(params.get("target") or ""), m_home=m_home)
     elif args.view == "audit-detail":
         out = get_audit_detail_view(args.path or args.target or str(params.get("path") or params.get("audit_id") or ""), m_home=m_home, audits_dirs=audits_dirs)
     elif args.view in ("metrics", ""):
-        out = get_metrics_view(
-            project=args.project if args.project is not None else str(params.get("project") or ""),
-            limit=args.limit if args.limit is not None else params.get("limit", DEFAULT_LIMIT),
-            q=args.q if args.q is not None else str(params.get("q") or ""),
-            since_signature=args.since_signature, m_home=m_home, audits_dirs=audits_dirs, brain_dir=brain_dir,
-        )
+        out = get_metrics_view(project=args.project if args.project is not None else str(params.get("project") or ""), limit=args.limit if args.limit is not None else params.get("limit", DEFAULT_LIMIT), q=args.q if args.q is not None else str(params.get("q") or ""), since_signature=args.since_signature, m_home=m_home, audits_dirs=audits_dirs, brain_dir=brain_dir)
     else:
         out = {"available": False, "error": f"Unknown view: {args.view!r}"}
 

@@ -1001,6 +1001,185 @@ class TestDashboardProviderSpi1(unittest.TestCase):
             self.assertTrue(det["truncated"])
             self.assertLess(len(json.dumps(det, ensure_ascii=False).encode("utf-8")), 450_000)
 
+    def test_purge_action_fail_closed_scopes_live_meta_propagation_and_non_resurrection(self) -> None:
+        from metrics.lifecycle import load_purge_state
+
+        mod_cfg = json.loads((PLUGIN_ROOT / "config" / "module.json").read_text(encoding="utf-8"))
+        self.assertIn("purge", mod_cfg["dashboard"]["actions"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            g_home = root / "g_home"
+            m_home = g_home / "metrics"
+            brain = root / "brain"
+            ctx = {"metrics_home": str(m_home), "brain_dir": str(brain)}
+            env_extra = {"GRAVITY_HOME": str(g_home), "GRAVITY_METRICS_HOME": str(m_home)}
+
+            cid_hist = "eeee0001-1111-2222-3333-000000000001"
+            cid_pend_done = "eeee0002-1111-2222-3333-000000000002"
+            cid_pend_run = "eeee0003-1111-2222-3333-000000000003"
+            cid_ign = "eeee0004-1111-2222-3333-000000000004"
+
+            for cid, status in ((cid_hist, "DONE"), (cid_pend_done, "DONE"), (cid_pend_run, "RUNNING"), (cid_ign, "DONE")):
+                _write_transcript(
+                    brain / cid,
+                    [
+                        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-01T10:00:00Z", "content": f"/gravity {cid[:8]}"},
+                        {"step_index": 1, "type": "PLANNER_RESPONSE", "status": status, "created_at": "2026-12-01T10:00:10Z", "model": "gemini-3.8-flash-tiered", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 100, "tool_calls": [{"name": "edit_file"}]},
+                    ],
+                )
+
+            archive_conversation(cid_hist, store_dir=m_home, history_path=m_home / "data" / "history.jsonl", brain_dir=brain, catalog_path=CATALOG_PATH, label="hist-purge", project="ProjP")
+            start_active_capture(cid_pend_done, start_step=0, label="done-cap", project="ProjP", store_dir=m_home)
+            start_active_capture(cid_pend_run, start_step=0, label="run-cap", project="ProjP", store_dir=m_home)
+            ignore_session(cid_ign, reason="noise", store_dir=m_home)
+
+            # Fail-closed: missing --confirm, non-bool confirm, missing/invalid scope
+            for bad_args, bad_stdin in (
+                (["--action", "purge", "--scope", "all", "--json"], {"params": {}, "context": ctx}),
+                (["--action", "purge", "--json"], {"params": {"scope": "all", "confirm": "true"}, "context": ctx}),
+                (["--action", "purge", "--confirm", "--json"], {"params": {}, "context": ctx}),
+                (["--action", "purge", "--scope", "invalid", "--confirm", "--json"], {"params": {}, "context": ctx}),
+            ):
+                bad_res = _invoke(bad_args, stdin_obj=bad_stdin, env_extra=env_extra)
+                self.assertFalse(bad_res["ok"])
+            self.assertEqual(len(load_history(m_home / "data" / "history.jsonl")), 1)
+            self.assertFalse((m_home / "purge_state.json").exists())
+
+            # Before purge_state.json exists, live-meta exposes empty watermark fields
+            lm_before = _invoke(["--view", "live-meta", "--metrics-home", str(m_home), "--json"], env_extra=env_extra)
+            self.assertIsNone(lm_before["cleared_before"])
+            self.assertIsNone(lm_before["cleared_before_epoch"])
+            self.assertEqual(lm_before["suppressed_cids"], {})
+
+            # Non-resurrection after remove while brain/<cid_hist> still exists
+            rm_res = _invoke(["--action", "remove", "--json"], stdin_obj={"params": {"target": "hist-purge"}, "context": ctx}, env_extra=env_extra)
+            self.assertTrue(rm_res["ok"])
+            self.assertTrue((brain / cid_hist).is_dir())
+            m_after_rm = _invoke(["--view", "metrics", "--json"], stdin_obj={"params": {}, "context": ctx}, env_extra=env_extra)
+            self.assertNotIn(cid_hist, {p["conversation_id"] for p in m_after_rm["pending_sessions"]})
+            self.assertIn(cid_hist, m_after_rm["purge_state"]["suppressed_cids"])
+
+            # live-meta signature invalidates immediately once purge_state.json exists
+            lm_after_rm = _invoke(["--view", "live-meta", "--metrics-home", str(m_home), "--since-signature", lm_before["signature"], "--json"], env_extra=env_extra)
+            self.assertTrue(lm_after_rm["changed"])
+            self.assertNotEqual(lm_after_rm["signature"], lm_before["signature"])
+            self.assertIn(cid_hist, lm_after_rm["suppressed_cids"])
+
+            # Scope pending: prunes DONE capture, keeps RUNNING capture, sets cleared_before_epoch
+            p_pend = _invoke(["--action", "purge", "--scope", "pending", "--confirm", "--json"], stdin_obj={"params": {}, "context": ctx}, env_extra=env_extra)
+            self.assertTrue(p_pend["ok"])
+            self.assertEqual(p_pend["scope"], "pending")
+            self.assertIsNotNone(p_pend["cleared_before_epoch"])
+            self.assertEqual(set(load_active_captures(m_home)), {cid_pend_run})
+
+            lm_after_pend = _invoke(["--view", "live-meta", "--metrics-home", str(m_home), "--since-signature", lm_after_rm["signature"], "--json"], env_extra=env_extra)
+            self.assertTrue(lm_after_pend["changed"])
+            self.assertEqual(lm_after_pend["cleared_before_epoch"], p_pend["cleared_before_epoch"])
+            self.assertEqual(lm_after_pend["cleared_before"], p_pend["cleared_before"])
+
+            # Scope ignored & history & all
+            p_ign = _invoke(["--action", "purge", "--scope", "ignored", "--confirm", "--json"], stdin_obj={"params": {}, "context": ctx}, env_extra=env_extra)
+            self.assertTrue(p_ign["ok"])
+            self.assertEqual(load_ignored_sessions(m_home), {})
+            self.assertIn(cid_ign, load_purge_state(m_home)["suppressed_cids"])
+
+            archive_conversation(cid_hist, store_dir=m_home, history_path=m_home / "data" / "history.jsonl", brain_dir=brain, catalog_path=CATALOG_PATH, label="hist-re", project="ProjP")
+            p_hist = _invoke(["--action", "purge", "--scope", "history", "--confirm", "--json"], stdin_obj={"params": {}, "context": ctx}, env_extra=env_extra)
+            self.assertTrue(p_hist["ok"])
+            self.assertEqual(load_history(m_home / "data" / "history.jsonl"), [])
+            self.assertIn(cid_hist, load_purge_state(m_home)["suppressed_cids"])
+
+            p_all = _invoke(["--action", "purge", "--json"], stdin_obj={"params": {"scope": "all", "confirm": True}, "context": ctx}, env_extra=env_extra)
+            self.assertTrue(p_all["ok"])
+            self.assertEqual(p_all["scope"], "all")
+            self.assertEqual(p_all["suppressed_count"], 0)
+            self.assertEqual(load_active_captures(m_home), {})
+            self.assertEqual(load_session_meta(m_home), {})
+
+            # Symlink safety for purge_state.json in live-meta
+            purge_file = m_home / "purge_state.json"
+            purge_file.unlink()
+            outside = root / "outside_purge.json"
+            outside.write_text(json.dumps({"schema_version": 1, "cleared_before_epoch": 9999999999.0, "suppressed_cids": {"evil": 1.0}}), encoding="utf-8")
+            try:
+                purge_file.symlink_to(outside)
+            except (OSError, NotImplementedError):
+                return
+            lm_sym = _invoke(["--view", "live-meta", "--metrics-home", str(m_home), "--json"], env_extra=env_extra)
+            self.assertIsNone(lm_sym["cleared_before_epoch"])
+            self.assertEqual(lm_sym["suppressed_cids"], {})
+            self.assertTrue(any("symlink" in w.lower() for w in lm_sym["warnings"]))
+
+    def test_cli_purge_subcommand_and_unsuppress_lifecycle(self) -> None:
+        from metrics.lifecycle import load_purge_state
+
+        cli_script = PLUGIN_ROOT / "scripts" / "cli.py"
+
+        def _run_cli(args: list, *, env_extra: dict) -> subprocess.CompletedProcess:
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **env_extra}
+            return subprocess.run(
+                [sys.executable, "-B", str(cli_script), *args],
+                text=True, encoding="utf-8", capture_output=True, env=env, timeout=15, check=False,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            g_home = root / "g_home"
+            m_home = g_home / "metrics"
+            brain = root / "brain"
+            env_extra = {"GRAVITY_HOME": str(g_home), "GRAVITY_METRICS_HOME": str(m_home)}
+            cid_h = "ffff0001-1111-2222-3333-000000000001"
+            cid_i = "ffff0002-1111-2222-3333-000000000002"
+            for cid in (cid_h, cid_i):
+                _write_transcript(
+                    brain / cid,
+                    [
+                        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-01T11:00:00Z", "content": "/gravity cli"},
+                        {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-01T11:00:10Z", "model": "gemini-3.8-flash-tiered", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 50, "tool_calls": [{"name": "edit_file"}]},
+                    ],
+                )
+            archive_conversation(cid_h, store_dir=m_home, history_path=m_home / "data" / "history.jsonl", brain_dir=brain, catalog_path=CATALOG_PATH, label="cli-h", project="ProjC")
+            ignore_session(cid_i, reason="cli-ign", store_dir=m_home)
+
+            # Fail-closed without --confirm / --yes or with invalid --scope
+            no_conf = _run_cli(["purge", "--scope", "all", "--store", str(m_home), "--brain-dir", str(brain), "--json"], env_extra=env_extra)
+            self.assertNotEqual(no_conf.returncode, 0)
+            self.assertFalse(json.loads(no_conf.stdout)["ok"])
+            self.assertFalse((m_home / "purge_state.json").exists())
+
+            bad_scope = _run_cli(["purge", "--scope", "bogus", "--confirm", "--store", str(m_home)], env_extra=env_extra)
+            self.assertNotEqual(bad_scope.returncode, 0)
+
+            # CLI purge --scope ignored --confirm --json, then unignore lifts suppression
+            p_ign = _run_cli(["purge", "--scope", "ignored", "--confirm", "--store", str(m_home), "--brain-dir", str(brain), "--json"], env_extra=env_extra)
+            self.assertEqual(p_ign.returncode, 0, p_ign.stderr)
+            ign_out = json.loads(p_ign.stdout)
+            self.assertTrue(ign_out["ok"])
+            self.assertEqual(ign_out["scope"], "ignored")
+            self.assertIn(cid_i, load_purge_state(m_home)["suppressed_cids"])
+
+            unign = _run_cli(["unignore", cid_i[:8], "--store", str(m_home), "--brain-dir", str(brain), "--json"], env_extra=env_extra)
+            self.assertEqual(unign.returncode, 0, unign.stderr)
+            self.assertNotIn(cid_i, load_purge_state(m_home)["suppressed_cids"])
+
+            # CLI purge --scope history --yes --json, then start lifts suppression
+            p_hist = _run_cli(["purge", "--scope", "history", "--yes", "--store", str(m_home), "--brain-dir", str(brain), "--json"], env_extra=env_extra)
+            self.assertEqual(p_hist.returncode, 0, p_hist.stderr)
+            self.assertIn(cid_h, load_purge_state(m_home)["suppressed_cids"])
+
+            st_res = _run_cli(["start", cid_h[:8], "--step", "0", "--store", str(m_home), "--brain-dir", str(brain), "--json"], env_extra=env_extra)
+            self.assertEqual(st_res.returncode, 0, st_res.stderr)
+            self.assertNotIn(cid_h, load_purge_state(m_home)["suppressed_cids"])
+
+            # CLI purge default scope=all with --confirm --json
+            p_all = _run_cli(["purge", "--confirm", "--store", str(m_home), "--brain-dir", str(brain), "--json"], env_extra=env_extra)
+            self.assertEqual(p_all.returncode, 0, p_all.stderr)
+            all_out = json.loads(p_all.stdout)
+            self.assertTrue(all_out["ok"])
+            self.assertEqual(all_out["scope"], "all")
+            self.assertIsNotNone(all_out["cleared_before_epoch"])
+
 
 if __name__ == "__main__":
     unittest.main()

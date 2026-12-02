@@ -40,6 +40,7 @@ from metrics import (  # noqa: E402
     unignore_session,
     update_session_metadata,
 )
+from metrics.store import PURGE_SCOPES, apply_purge  # noqa: E402
 
 DEFAULT_CATALOG_PATH = PLUGIN_ROOT / "config" / "pricing_catalog.json"
 
@@ -524,6 +525,35 @@ def _cmd_unignore(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_purge(args: argparse.Namespace) -> int:
+    if not getattr(args, "confirm", False):
+        return _emit_error(args, "Confirmation requise : passez --confirm ou --yes pour exécuter la purge.")
+    store_dir, history_path = resolve_store_paths(args.history, args.store)
+    brain_dir = args.brain_dir.expanduser()
+    try:
+        res = apply_purge(
+            args.scope,
+            store_dir=store_dir,
+            brain_dir=brain_dir,
+            history_path=history_path,
+        )
+    except ValueError as exc:
+        return _emit_error(args, str(exc))
+    if args.json:
+        _emit_json({"ok": True, "action": "purge", **res})
+        return 0
+    counts = res.get("counts") or {}
+    print(
+        f"[OK] Purge '{res['scope']}' effectuée : "
+        f"history={counts.get('history_records', 0)}, reports={counts.get('reports', 0)}, "
+        f"signals={counts.get('signals', 0)}, captures={counts.get('active_captures', 0)}, "
+        f"ignored={counts.get('ignored', 0)}, meta={counts.get('session_meta', 0)}."
+    )
+    if res.get("cleared_before"):
+        print(f"     Watermark : {res['cleared_before']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cli.py",
@@ -691,6 +721,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_unign.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
     p_unign.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
     p_unign.set_defaults(func=_cmd_unignore)
+
+    p_purge = sub.add_parser("purge", help="Purge atomiquement les données métriques ciblées avec watermark anti-résurrection.")
+    p_purge.add_argument(
+        "--scope",
+        choices=("all", "history", "pending", "ignored"),
+        default="all",
+        help="Portée de purge : all (défaut), history, pending ou ignored.",
+    )
+    p_purge.add_argument("--confirm", "--yes", "-y", dest="confirm", action="store_true", help="Confirme explicitement la purge (requis).")
+    p_purge.add_argument("--brain-dir", type=Path, default=default_brain_dir(), help="Répertoire des conversations.")
+    p_purge.add_argument("--store", type=Path, default=None, help="Dossier centralisé.")
+    p_purge.add_argument("--history", type=Path, default=None, help="Chemin explicite vers history.jsonl.")
+    p_purge.add_argument("--json", action="store_true", help="Sortie structurée au format JSON.")
+    p_purge.set_defaults(func=_cmd_purge)
 
     return parser
 
