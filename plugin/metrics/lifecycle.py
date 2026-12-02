@@ -5,9 +5,11 @@ import contextlib
 from datetime import datetime, timezone
 import importlib
 import json
+import math
 from pathlib import Path
 import sys
-from typing import Any, Dict, Iterator, Optional, Union
+import time
+from typing import Any, Dict, Iterable, Iterator, Optional, Union
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
@@ -15,15 +17,39 @@ if str(_PLUGIN_ROOT) not in sys.path:
 
 _atomic_io = importlib.import_module("_shared.atomic_io")
 _file_lock = importlib.import_module("_shared.file_lock")
+_path_safety = importlib.import_module("_shared.path_safety")
 _tr_reader = importlib.import_module("_shared.transcript_reader")
 
 from .pricing import default_store_dir
 
 MAX_SESSION_META_ENTRIES = 500
+MAX_SUPPRESSED_CIDS = 500
+PURGE_STATE_FILENAME = "purge_state.json"
 
 
 def _now_iso_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _format_epoch_iso_utc(epoch: float) -> str:
+    return datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_epoch(raw: Any) -> Optional[float]:
+    """Parse un horodatage ISO-8601 en epoch float UTC (`None` si invalide)."""
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ep = dt.timestamp()
+        return ep if math.isfinite(ep) else None
+    except ValueError:
+        return None
 
 
 @contextlib.contextmanager
@@ -227,14 +253,18 @@ def start_active_capture(
         "started_at": now_iso,
         "updated_at": now_iso,
     }
+    result_entry: Optional[Dict[str, Any]] = None
     with state_file_lock(cap_path):
         raw = _read_json_dict(cap_path)
         captures = raw.get("captures") if isinstance(raw.get("captures"), dict) else {}
         if not overwrite and isinstance(captures.get(cid), dict):
-            return dict(captures[cid])
-        captures[cid] = entry
-        _atomic_write_json(cap_path, {"schema_version": 1, "captures": captures})
-    return entry
+            result_entry = dict(captures[cid])
+        else:
+            captures[cid] = entry
+            _atomic_write_json(cap_path, {"schema_version": 1, "captures": captures})
+            result_entry = entry
+    clear_suppressed_cid(cid, store_dir=store_dir)
+    return result_entry
 
 
 def pop_active_capture(
@@ -302,19 +332,222 @@ def unignore_session(
     *,
     store_dir: Optional[Union[Path, str]] = None,
 ) -> bool:
-    """Retire `conversation_id` de `ignored.json`. Retourne True si présent."""
+    """Retire `conversation_id` de `ignored.json` et lève son éventuelle suppression. Retourne True si présent."""
     cid = str(conversation_id or "").strip()
     if not cid:
         return False
     s_dir = _resolve_dir(store_dir)
     ign_path = s_dir / "ignored.json"
-    if not ign_path.is_file():
+    was_ignored = False
+    if ign_path.is_file():
+        with state_file_lock(ign_path):
+            raw = _read_json_dict(ign_path)
+            ignored = raw.get("ignored") if isinstance(raw.get("ignored"), dict) else {}
+            removed = ignored.pop(cid, None)
+            if removed is not None:
+                _atomic_write_json(ign_path, {"schema_version": 1, "ignored": ignored})
+                was_ignored = True
+    clear_suppressed_cid(cid, store_dir=store_dir)
+    return was_ignored
+
+
+def _clear_map_file(path: Path, map_key: str) -> int:
+    if not path.is_file() and not _path_safety.is_symlink_or_junction(path):
+        return 0
+    with state_file_lock(path):
+        raw = _read_json_dict(path)
+        items = raw.get(map_key) if isinstance(raw.get(map_key), dict) else {}
+        count = len(items)
+        _atomic_write_json(path, {"schema_version": 1, map_key: {}})
+        return count
+
+
+def clear_active_captures(*, store_dir: Optional[Union[Path, str]] = None) -> int:
+    """Vide atomiquement `active_captures.json` sous verrou et retourne le nombre d'entrées supprimées."""
+    return _clear_map_file(_resolve_dir(store_dir) / "active_captures.json", "captures")
+
+
+def clear_ignored_sessions(*, store_dir: Optional[Union[Path, str]] = None) -> int:
+    """Vide atomiquement `ignored.json` sous verrou et retourne le nombre d'entrées supprimées."""
+    return _clear_map_file(_resolve_dir(store_dir) / "ignored.json", "ignored")
+
+
+def clear_session_meta(*, store_dir: Optional[Union[Path, str]] = None) -> int:
+    """Vide atomiquement `session_meta.json` sous verrou et retourne le nombre d'entrées supprimées."""
+    return _clear_map_file(_resolve_dir(store_dir) / "session_meta.json", "sessions")
+
+
+def prune_active_captures(
+    keep_predicate: Any,
+    *,
+    store_dir: Optional[Union[Path, str]] = None,
+) -> int:
+    """Retire sous verrou les captures ne satisfaisant pas `keep_predicate(cid, entry)`."""
+    s_dir = _resolve_dir(store_dir)
+    cap_path = s_dir / "active_captures.json"
+    if not cap_path.is_file() and not _path_safety.is_symlink_or_junction(cap_path):
+        return 0
+    with state_file_lock(cap_path):
+        raw = _read_json_dict(cap_path)
+        captures = raw.get("captures") if isinstance(raw.get("captures"), dict) else {}
+        kept: Dict[str, Any] = {}
+        removed = 0
+        for raw_cid, entry in captures.items():
+            cid = str(raw_cid or "").strip()
+            if cid and isinstance(entry, dict) and keep_predicate(cid, entry):
+                kept[cid] = entry
+            else:
+                removed += 1
+        if removed > 0:
+            _atomic_write_json(cap_path, {"schema_version": 1, "captures": kept})
+        return removed
+
+
+def _normalize_suppressed_cids(
+    raw_map: Any,
+    *,
+    max_entries: int = MAX_SUPPRESSED_CIDS,
+) -> Dict[str, float]:
+    if not isinstance(raw_map, dict):
+        return {}
+    cleaned: Dict[str, float] = {}
+    for raw_k, raw_v in raw_map.items():
+        if not isinstance(raw_k, str):
+            continue
+        cid = raw_k.strip()
+        if not cid:
+            continue
+        ep: Optional[float] = None
+        if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+            val = float(raw_v)
+            if math.isfinite(val):
+                ep = val
+        elif isinstance(raw_v, str):
+            ep = parse_iso_epoch(raw_v)
+        if ep is not None:
+            cleaned[cid] = ep
+    if len(cleaned) > max_entries:
+        ordered = sorted(cleaned.items(), key=lambda kv: (-kv[1], kv[0]))[:max_entries]
+        cleaned = dict(ordered)
+    return cleaned
+
+
+def _parse_purge_state_dict(raw: Dict[str, Any]) -> Dict[str, Any]:
+    raw_cb = raw.get("cleared_before")
+    cb_str = raw_cb.strip() if isinstance(raw_cb, str) and raw_cb.strip() else None
+    raw_ep = raw.get("cleared_before_epoch")
+    ep_val: Optional[float] = None
+    if isinstance(raw_ep, (int, float)) and not isinstance(raw_ep, bool) and math.isfinite(float(raw_ep)):
+        ep_val = float(raw_ep)
+    elif cb_str is not None:
+        ep_val = parse_iso_epoch(cb_str)
+    if cb_str is None and ep_val is not None:
+        cb_str = _format_epoch_iso_utc(ep_val)
+    raw_upd = raw.get("updated_at")
+    upd_str = raw_upd.strip() if isinstance(raw_upd, str) and raw_upd.strip() else None
+    return {
+        "schema_version": 1,
+        "cleared_before": cb_str,
+        "cleared_before_epoch": ep_val,
+        "suppressed_cids": _normalize_suppressed_cids(raw.get("suppressed_cids")),
+        "updated_at": upd_str,
+    }
+
+
+def load_purge_state(store_dir: Optional[Union[Path, str]] = None) -> Dict[str, Any]:
+    """Charge l'état de purge (`cleared_before`, `cleared_before_epoch`, `suppressed_cids`) depuis `purge_state.json`."""
+    purge_path = _resolve_dir(store_dir) / PURGE_STATE_FILENAME
+    if _path_safety.is_symlink_or_junction(purge_path):
+        return _parse_purge_state_dict({})
+    return _parse_purge_state_dict(_read_json_dict(purge_path))
+
+
+def save_purge_state(
+    state: Optional[Dict[str, Any]] = None,
+    *,
+    store_dir: Optional[Union[Path, str]] = None,
+    cleared_before: Optional[str] = None,
+    cleared_before_epoch: Optional[float] = None,
+    suppressed_cids: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Persiste atomiquement `purge_state.json` sous verrou `purge_state.lock`."""
+    purge_path = _resolve_dir(store_dir) / PURGE_STATE_FILENAME
+    base = dict(state) if isinstance(state, dict) else {}
+    if cleared_before is not None:
+        base["cleared_before"] = cleared_before
+    if cleared_before_epoch is not None:
+        base["cleared_before_epoch"] = cleared_before_epoch
+    if suppressed_cids is not None:
+        base["suppressed_cids"] = suppressed_cids
+    normalized = _parse_purge_state_dict(base)
+    normalized["updated_at"] = _now_iso_utc()
+    with state_file_lock(purge_path):
+        _atomic_write_json(purge_path, normalized)
+    return normalized
+
+
+def record_suppressed_cids(
+    conversation_ids: Iterable[str],
+    epoch: Optional[float] = None,
+    *,
+    store_dir: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    """Ajoute atomiquement des `conversation_id` à `suppressed_cids` (plafonné à 500)."""
+    clean_cids = [str(c or "").strip() for c in (conversation_ids or ()) if str(c or "").strip()]
+    if not clean_cids:
+        return load_purge_state(store_dir)
+    if epoch is None:
+        eff_epoch = time.time()
+    elif isinstance(epoch, bool) or not isinstance(epoch, (int, float)) or not math.isfinite(float(epoch)):
+        raise ValueError(f"Epoch de suppression invalide : {epoch!r}")
+    else:
+        eff_epoch = float(epoch)
+    purge_path = _resolve_dir(store_dir) / PURGE_STATE_FILENAME
+    with state_file_lock(purge_path):
+        cur = _parse_purge_state_dict(_read_json_dict(purge_path))
+        sup = dict(cur["suppressed_cids"])
+        for cid in clean_cids:
+            sup[cid] = eff_epoch
+        cur["suppressed_cids"] = _normalize_suppressed_cids(sup)
+        cur["updated_at"] = _now_iso_utc()
+        _atomic_write_json(purge_path, cur)
+    return cur
+
+
+def record_suppressed_cid(
+    conversation_id: str,
+    epoch: Optional[float] = None,
+    *,
+    store_dir: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    """Ajoute atomiquement un `conversation_id` dans `suppressed_cids`."""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return load_purge_state(store_dir)
+    return record_suppressed_cids([cid], epoch=epoch, store_dir=store_dir)
+
+
+def clear_suppressed_cid(
+    conversation_id: str,
+    *,
+    store_dir: Optional[Union[Path, str]] = None,
+) -> bool:
+    """Retire `conversation_id` de `suppressed_cids`. Retourne True si présent."""
+    cid = str(conversation_id or "").strip()
+    if not cid:
         return False
-    with state_file_lock(ign_path):
-        raw = _read_json_dict(ign_path)
-        ignored = raw.get("ignored") if isinstance(raw.get("ignored"), dict) else {}
-        removed = ignored.pop(cid, None)
-        if removed is not None:
-            _atomic_write_json(ign_path, {"schema_version": 1, "ignored": ignored})
-            return True
-    return False
+    purge_path = _resolve_dir(store_dir) / PURGE_STATE_FILENAME
+    if _path_safety.is_symlink_or_junction(purge_path):
+        raise ValueError(f"Refusing symlink or junction purge state: {purge_path}")
+    if not purge_path.is_file():
+        return False
+    with state_file_lock(purge_path):
+        cur = _parse_purge_state_dict(_read_json_dict(purge_path))
+        sup = dict(cur["suppressed_cids"])
+        if cid not in sup:
+            return False
+        sup.pop(cid, None)
+        cur["suppressed_cids"] = sup
+        cur["updated_at"] = _now_iso_utc()
+        _atomic_write_json(purge_path, cur)
+        return True

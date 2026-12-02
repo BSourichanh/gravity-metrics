@@ -25,7 +25,9 @@ from .agent_tree import (
 from .lifecycle import (
     load_active_captures,
     load_ignored_sessions,
+    load_purge_state,
     load_session_meta,
+    parse_iso_epoch,
 )
 from .pricing import classify_agent
 from .prompt_classifier import _clean_pending_title, _extract_label_keywords, extract_user_request_text
@@ -652,6 +654,9 @@ def list_pending_sessions(
     session_meta = load_session_meta(eff_store)
     active_captures = load_active_captures(eff_store)
     ignored_map = load_ignored_sessions(eff_store)
+    purge_state = load_purge_state(eff_store)
+    cleared_before_ep = purge_state.get("cleared_before_epoch")
+    suppressed_cids = purge_state.get("suppressed_cids") or {}
 
     known_session_ids = _collect_known_gravity_session_ids(runs_jsonl_paths)
     known_child_ids = load_known_child_conversation_ids(base)
@@ -690,22 +695,10 @@ def list_pending_sessions(
         start_idx, end_idx = int(win.get("start_line_idx") or 0), win.get("end_line_idx")
         entries: List[Dict[str, Any]] = tx["entries"]
         win_end_step = max(
-            (
-                e["step_index"]
-                for e in entries
-                if e["line_idx"] >= start_idx
-                and (end_idx is None or e["line_idx"] < end_idx)
-                and isinstance(e.get("step_index"), int)
-            ),
+            (e["step_index"] for e in entries if e["line_idx"] >= start_idx and (end_idx is None or e["line_idx"] < end_idx) and isinstance(e.get("step_index"), int)),
             default=None,
         )
-        if _is_window_archived(
-            cdir.name,
-            win.get("start_step_index"),
-            str(win.get("mode") or ""),
-            archived_keys,
-            win_end_step=win_end_step,
-        ):
+        if _is_window_archived(cdir.name, win.get("start_step_index"), str(win.get("mode") or ""), archived_keys, win_end_step=win_end_step):
             continue
         llm_calls = 0
         has_work_activity = False
@@ -729,39 +722,30 @@ def list_pending_sessions(
         if llm_calls == 0:
             continue
 
+        mtime = float(tx["mtime"] or 0.0)
+        is_active = bool(cap_entry is not None or last_status == "RUNNING")
+        if not is_active:
+            cutoffs = [c for c in (cleared_before_ep, suppressed_cids.get(cdir.name)) if isinstance(c, (int, float))]
+            if cutoffs:
+                last_ts_ep = parse_iso_epoch(last_ts) if last_ts else None
+                activity_epoch = max(mtime, last_ts_ep) if last_ts_ep is not None else mtime
+                if activity_epoch <= max(cutoffs):
+                    continue
+
         apply_win = bool(win.get("has_gravity_anchor") or win.get("mode") != "full_conversation")
         wf_children = discover_workflow_children(cdir.name, base)
         subagent_children = _discover_direct_subagent_children(cdir)
         active_subagents = [
             s for s in subagent_children
-            if not apply_win or _is_spawn_in_window(
-                s.get("spawn_step_index"), None,
-                str(base / s["conversation_id"] / ".system_generated" / "logs" / "transcript.jsonl"), win,
-            )
+            if not apply_win or _is_spawn_in_window(s.get("spawn_step_index"), None, str(base / s["conversation_id"] / ".system_generated" / "logs" / "transcript.jsonl"), win)
         ]
-        if (
-            not include_noise
-            and not wf_children
-            and not any(_is_prod_subagent(s) for s in active_subagents)
-            and cap_entry is None
-            and not has_work_activity
-        ):
+        if not include_noise and not wf_children and not any(_is_prod_subagent(s) for s in active_subagents) and cap_entry is None and not has_work_activity:
             continue
-        active_wf = [
-            c for c in wf_children
-            if not apply_win or _is_spawn_in_window(c.get("spawn_step_index"), None, None, win)
-        ]
-        milestones = _compute_pending_milestones(
-            entries, start_idx, end_idx, [], [], bool(wf_children),
-            wf_children=active_wf, subagent_children=active_subagents,
-        )
+        active_wf = [c for c in wf_children if not apply_win or _is_spawn_in_window(c.get("spawn_step_index"), None, None, win)]
+        milestones = _compute_pending_milestones(entries, start_idx, end_idx, [], [], bool(wf_children), wf_children=active_wf, subagent_children=active_subagents)
 
         meta_entry = session_meta.get(cdir.name) or {}
-        resolved_proj = (
-            str((cap_entry or {}).get("project") or "").strip()
-            or str(meta_entry.get("project") or "").strip()
-        )
-        mtime = float(tx["mtime"] or 0.0)
+        resolved_proj = str((cap_entry or {}).get("project") or "").strip() or str(meta_entry.get("project") or "").strip()
         updated_at = last_ts or datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         item: Dict[str, Any] = {
             "conversation_id": cdir.name,
@@ -772,7 +756,7 @@ def list_pending_sessions(
             "started_at": win["start_ts"],
             "updated_at": updated_at,
             "llm_calls": llm_calls,
-            "is_active": bool(cap_entry is not None or last_status == "RUNNING"),
+            "is_active": is_active,
             "active_capture": dict(cap_entry) if isinstance(cap_entry, dict) else None,
             "current_phase": milestones["current_phase"],
             "milestones": milestones,
