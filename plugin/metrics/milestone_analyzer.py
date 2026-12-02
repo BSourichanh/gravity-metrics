@@ -35,7 +35,7 @@ _CONCEPTION_AGENT_TYPES = frozenset({"research", "discovery", "teamwork_explorer
 _PLAN_AGENT_TYPES = frozenset({"planner", "teamwork_interviewer"})
 _VERIF_AGENT_TYPES = frozenset({"reviewer", "teamwork_reviewer", "teamwork_challenger", "teamwork_auditor"})
 _PLAN_PROMPT_RE = re.compile(
-    r"^/(?:plan(?::[a-z0-9_-]+)?|gravity-architect(?::gravity-architect)?\s+(?:handoff|tasks|plan))\b",
+    r"^/(?:plan(?::[a-z0-9_-]+)?|gravity-architect(?::gravity-architect)?\s+(?:handoff|tasks?|plan))\b",
     re.IGNORECASE,
 )
 
@@ -241,63 +241,61 @@ def _analyze_milestones_window(
     subagent_agents: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Analyse les signaux de jalons d'une fenêtre (partagé entre collecte et pending)."""
+    arch_steps = [int(e["step_index"]) for e in win_entries if e.get("is_architect") and isinstance(e.get("step_index"), int)]
+    has_architect = bool(arch_steps) or any(e.get("is_architect") for e in win_entries)
+    first_arch_step = min(arch_steps) if arch_steps else None
+    post_entries = win_entries if first_arch_step is None else [
+        e for e in win_entries if not isinstance(e.get("step_index"), int) or int(e["step_index"]) >= first_arch_step
+    ]
+
+    def _after_arch(step: Any) -> bool:
+        return isinstance(step, int) and not isinstance(step, bool) and (first_arch_step is None or int(step) >= first_arch_step)
+
+    def _post_ag(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return items if first_arch_step is None else [
+            a for a in items
+            if not isinstance(a.get("spawn_step_index"), int) or isinstance(a.get("spawn_step_index"), bool) or int(a["spawn_step_index"]) >= first_arch_step
+        ]
+
+    bridge_agents, wf_agents, prod_subagents = _post_ag(bridge_agents), _post_ag(wf_agents), _post_ag(prod_subagents)
+    subagent_agents = _post_ag(subagent_agents) if subagent_agents is not None else None
     all_child_agents = bridge_agents + wf_agents + (subagent_agents if subagent_agents is not None else prod_subagents)
     plan_agents = [a for a in all_child_agents if _classify_milestone_phase(a) == "planification"]
     prod_agents = [a for a in all_child_agents if _classify_milestone_phase(a) == "production"]
     verif_agents = [a for a in all_child_agents if _classify_milestone_phase(a) == "validation"]
 
-    has_architect = any(e.get("is_architect") for e in win_entries)
     has_bridge = bool(bridge_agents or root_links)
-    has_swarm = any(e.get("is_swarm") or "swarm" in (e.get("tool_names") or []) for e in win_entries)
-    has_wf = bool(wf_agents) or any("run_workflow" in (e.get("tool_names") or []) for e in win_entries)
-    has_direct_edit = any(e.get("has_direct_edit_tool") for e in win_entries)
+    has_swarm = any(e.get("is_swarm") or "swarm" in (e.get("tool_names") or []) for e in post_entries)
+    has_wf = bool(wf_agents) or any("run_workflow" in (e.get("tool_names") or []) for e in post_entries)
+    has_direct_edit = any(e.get("has_direct_edit_tool") for e in post_entries)
     strong_plan_entry_steps = [
-        int(e["step_index"])
-        for e in win_entries
+        int(e["step_index"]) for e in post_entries
         if isinstance(e.get("step_index"), int)
-        and (
-            bool(e.get("has_plan_signal"))
-            or (e.get("is_user") and bool(_PLAN_PROMPT_RE.match(str(e.get("clean_prompt") or ""))))
-        )
+        and (bool(e.get("has_plan_signal")) or (e.get("is_user") and bool(_PLAN_PROMPT_RE.match(str(e.get("clean_prompt") or "")))))
     ]
-    is_4_phases = (
-        has_bridge or has_architect or has_swarm
-        or bool(prod_subagents) or bool(plan_agents) or has_wf or bool(strong_plan_entry_steps)
-    )
+    is_4_phases = has_architect
 
-    plan_child_steps = [
-        int(a["spawn_step_index"])
-        for a in plan_agents
-        if isinstance(a.get("spawn_step_index"), int)
-    ]
+    plan_child_steps = [int(a["spawn_step_index"]) for a in plan_agents if _after_arch(a.get("spawn_step_index"))]
     strong_plan_steps = plan_child_steps + strong_plan_entry_steps
     if strong_plan_steps:
         first_plan_step = min(strong_plan_steps)
     elif plan_agents:
         first_plan_step = None
     else:
-        update_plan_steps = [
-            int(e["step_index"])
-            for e in win_entries
-            if isinstance(e.get("step_index"), int)
-            and "update_steps" in (e.get("tool_names") or [])
-        ]
+        update_plan_steps = [int(e["step_index"]) for e in post_entries if isinstance(e.get("step_index"), int) and "update_steps" in (e.get("tool_names") or [])]
         first_plan_step = min(update_plan_steps) if update_plan_steps else None
     has_plan_activity = bool(plan_agents) or first_plan_step is not None
 
-    link_steps = [int(lnk["spawn_step_index"]) for lnk in root_links if isinstance(lnk.get("spawn_step_index"), int)]
-    prod_child_steps = [
-        int(a["spawn_step_index"])
-        for a in prod_agents
-        if isinstance(a.get("spawn_step_index"), int)
-    ]
+    link_steps = [int(lnk["spawn_step_index"]) for lnk in root_links if _after_arch(lnk.get("spawn_step_index"))]
+    prod_child_steps = [int(a["spawn_step_index"]) for a in prod_agents if _after_arch(a.get("spawn_step_index"))]
     has_prod_wf_or_none = (not wf_agents) or any(_classify_milestone_phase(a) == "production" for a in wf_agents)
     tool_prod_steps = [
         int(e["step_index"])
-        for e in win_entries
+        for e in post_entries
         if isinstance(e.get("step_index"), int)
         and (
             e.get("is_swarm")
+            or e.get("is_workflow")
             or "swarm" in (e.get("tool_names") or [])
             or (has_prod_wf_or_none and "run_workflow" in (e.get("tool_names") or []))
             or e.get("has_direct_edit_tool")
@@ -309,7 +307,7 @@ def _analyze_milestones_window(
 
     verif_step: Optional[int] = None
     archive_step: Optional[int] = None
-    for e in win_entries:
+    for e in post_entries:
         st_i = e.get("step_index")
         if (e.get("is_architect_archive") or e.get("has_cli_record_or_archive")) and archive_step is None and isinstance(st_i, int):
             archive_step = st_i
@@ -335,7 +333,7 @@ def _analyze_milestones_window(
         if verif_child_steps:
             verif_step = min(verif_child_steps)
 
-    has_close_cmd = any(e.get("is_architect_archive") or e.get("has_cli_record_or_archive") for e in win_entries)
+    has_close_cmd = any(e.get("is_architect_archive") or e.get("has_cli_record_or_archive") for e in post_entries)
     has_prod_activity = bool(
         first_prod_step is not None or bridge_agents or prod_agents or prod_subagents
         or has_swarm or (has_wf and has_prod_wf_or_none) or has_direct_edit or pending_jobs
@@ -344,6 +342,7 @@ def _analyze_milestones_window(
     return {
         "is_4_phases": is_4_phases,
         "has_bridge": has_bridge,
+        "first_arch_step": first_arch_step,
         "first_plan_step": first_plan_step,
         "has_plan_activity": has_plan_activity,
         "first_prod_step": first_prod_step,
@@ -420,6 +419,7 @@ def _compute_session_milestones(
         p_prod = _empty_phase("production", "Production")
         p_val = _empty_phase("validation", "Validation")
 
+        first_arch_step = sig.get("first_arch_step")
         first_plan_step = sig["first_plan_step"]
         first_prod_step = sig["first_prod_step"]
         verif_step = sig["verif_step"]
@@ -479,6 +479,9 @@ def _compute_session_milestones(
             if ag["conversation_id"] == root_id:
                 continue
             src, sp = ag.get("source"), ag.get("spawn_step_index")
+            if isinstance(sp, int) and not isinstance(sp, bool) and first_arch_step is not None and sp < first_arch_step:
+                _add_agent_to_phase(p_conc, ag)
+                continue
             p_kind = _classify_milestone_phase(ag)
             if p_kind == "validation":
                 _add_agent_to_phase(p_val, ag)

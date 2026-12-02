@@ -327,7 +327,7 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                 content = str(obj.get("content") or "")
                 is_user = step_type == "USER_INPUT"
                 metrics_action = ""
-                is_metrics = is_gravity = is_architect = is_architect_archive = is_swarm = False
+                is_metrics = is_gravity = is_architect = is_architect_archive = is_swarm = is_workflow = False
                 clean_prompt = ""
                 if is_user:
                     if first_prompt_raw is None:
@@ -339,9 +339,10 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                     is_gravity = is_gravity_session_prompt(content)
                     if not has_gravity_cmd and is_gravity:
                         has_gravity_cmd = True
-                    is_architect = clean_prompt.lower().startswith("/gravity-architect")
+                    is_architect = is_gravity and clean_prompt.lower().startswith("/gravity-architect")
                     is_architect_archive = parse_architect_archive_prompt(content) is not None
                     is_swarm = bool(_SWARM_CMD_RE.match(clean_prompt))
+                    is_workflow = is_gravity and clean_prompt.lower().startswith("/gravity-workflow")
 
                 meta_obj = obj.get("metadata")
                 meta_str = json.dumps(meta_obj, ensure_ascii=False) if isinstance(meta_obj, dict) else ""
@@ -398,6 +399,7 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                         "is_architect": is_architect,
                         "is_architect_archive": is_architect_archive,
                         "is_swarm": is_swarm,
+                        "is_workflow": is_workflow,
                         "is_planner": step_type == "PLANNER_RESPONSE",
                         "has_marker": has_marker,
                         "has_open_marker": has_open_marker,

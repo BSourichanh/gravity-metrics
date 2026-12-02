@@ -423,6 +423,145 @@ class TestSessionContinuityAndPhases(unittest.TestCase):
             self.assertEqual(len(loaded_legacy), 1)
             self.assertIsNone(loaded_legacy[0].get("category_tokens"))
 
+    def test_4_phases_singular_task_and_workflow_prompt_anchor_production(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            cid = "ph020001-1111-4111-8111-111111111111"
+            _write_transcript(
+                brain / cid,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-02T09:00:00Z", "content": "/gravity-architect spec auth"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T09:00:10Z", "model": "gemini-4-neon", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 100, "tool_calls": [{"name": "read_file"}]},
+                    {"step_index": 2, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-02T09:01:00Z", "content": "/gravity-architect task auth"},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T09:01:10Z", "model": "gemini-4-neon", "input_tokens": 2_000, "cache_read_tokens": 0, "output_tokens": 200, "tool_calls": [{"name": "update_steps"}]},
+                    {"step_index": 4, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-02T09:02:00Z", "content": "/gravity-workflow implémente auth"},
+                    {"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T09:02:10Z", "model": "gemini-4-neon", "input_tokens": 3_000, "cache_read_tokens": 0, "output_tokens": 300, "tool_calls": [{"name": "read_file"}]},
+                    {"step_index": 6, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T09:02:30Z", "model": "gemini-4-neon", "input_tokens": 4_000, "cache_read_tokens": 0, "output_tokens": 400, "tool_calls": [{"name": "edit_file", "arguments": {"Path": "plugin/auth.py"}}]},
+                ],
+            )
+            metrics = collect_run_metrics(cid, brain, CATALOG_PATH, gravity_window=True)
+            ms = metrics["milestones"]
+            self.assertEqual(ms["mode"], "4_phases")
+            self.assertEqual(ms["current_phase"], "Production")
+            by_pid = {p["id"]: p for p in ms["phases"]}
+            self.assertEqual(by_pid["conception"]["tokens"], 1_100)
+            self.assertEqual(by_pid["planification"]["tokens"], 2_200)
+            self.assertEqual(by_pid["production"]["tokens"], 7_700)
+            self.assertEqual(by_pid["validation"]["tokens"], 0)
+
+    def test_case_b_locks_4_phases_without_non_consultative_architect(self) -> None:
+        from metrics.milestone_analyzer import _analyze_milestones_window
+        from metrics.transcript_index import _get_transcript_index
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            cases = [
+                ("ph020002-1111-4111-8111-111111111111", "/gravity-workflow fix parser", [{"name": "update_steps"}, {"name": "swarm"}]),
+                ("ph020003-1111-4111-8111-111111111111", "/gravity-architect status", [{"name": "update_steps"}, {"name": "run_workflow"}, {"name": "edit_file", "arguments": {"Path": "plugin/a.py"}}]),
+                ("ph020004-1111-4111-8111-111111111111", "/gravity-architect", [{"name": "update_steps"}, {"name": "edit_file", "arguments": {"Path": "plugin/b.py"}}]),
+            ]
+            for cid, prompt, tool_calls in cases:
+                tpath = _write_transcript(
+                    brain / cid,
+                    [
+                        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-02T09:10:00Z", "content": prompt},
+                        {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T09:10:10Z", "model": "gemini-4-neon", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 100, "tool_calls": tool_calls},
+                    ],
+                )
+                tx = _get_transcript_index(tpath)
+                sig = _analyze_milestones_window(
+                    tx["entries"],
+                    root_links=[{"spawn_step_index": 1}],
+                    bridge_agents=[],
+                    wf_agents=[{"type_name": "planner", "role": "planner", "spawn_step_index": 1}],
+                    prod_subagents=[{"type_name": "builder", "role": "builder", "spawn_step_index": 1}],
+                    pending_jobs=[],
+                )
+                self.assertFalse(sig["is_4_phases"], prompt)
+                m = collect_run_metrics(cid, brain, CATALOG_PATH, gravity_window=False)
+                self.assertEqual(m["milestones"]["mode"], "2_phases", prompt)
+                self.assertEqual([p["id"] for p in m["milestones"]["phases"]], ["production", "cloture"])
+
+    def test_pre_architect_steps_do_not_trigger_planification_or_production(self) -> None:
+        from metrics.lifecycle import start_active_capture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brain = root / "brain"
+            store = root / "store"
+            hist_path = store / "data" / "history.jsonl"
+            cid = "ph020005-1111-4111-8111-111111111111"
+            _write_transcript(
+                brain / cid,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-02T09:20:00Z", "content": "bonjour"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T09:20:10Z", "model": "gemini-4-neon", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 100, "tool_calls": [{"name": "update_steps"}, {"name": "swarm"}, {"name": "edit_file", "arguments": {"Path": "plugin/pre.py"}}]},
+                    {"step_index": 2, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-02T09:21:00Z", "content": "/gravity-architect spec feature"},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T09:21:10Z", "model": "gemini-4-neon", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 50, "tool_calls": [{"name": "read_file"}]},
+                ],
+            )
+            start_active_capture(cid, start_step=0, label="pre-arch", source="manual", store_dir=store)
+            pending = list_pending_sessions(brain, hist_path, store_dir=store)
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["current_phase"], "Conception")
+
+            metrics = collect_run_metrics(cid, brain, CATALOG_PATH, from_step=0, store_dir=store)
+            ms = metrics["milestones"]
+            self.assertEqual(ms["mode"], "4_phases")
+            self.assertEqual(ms["current_phase"], "Conception")
+            by_pid = {p["id"]: p for p in ms["phases"]}
+            self.assertEqual(by_pid["conception"]["tokens"], 1_650)
+            self.assertEqual(by_pid["planification"]["tokens"], 0)
+            self.assertEqual(by_pid["production"]["tokens"], 0)
+            self.assertEqual(by_pid["validation"]["tokens"], 0)
+
+    def test_pre_architect_child_agent_routed_to_conception(self) -> None:
+        from metrics.lifecycle import start_active_capture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brain = root / "brain"
+            store = root / "store"
+            hist_path = store / "data" / "history.jsonl"
+            cid = "ph020006-1111-4111-8111-111111111111"
+            sub_pre_plan = "sub-pre-p111-4111-8111-111111111111"
+            sub_pre_rev = "sub-pre-r111-4111-8111-111111111111"
+            _write_transcript(
+                brain / cid,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-02T09:30:00Z", "content": "bonjour"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T09:30:10Z", "model": "gemini-4-neon", "input_tokens": 1_000, "cache_read_tokens": 0, "output_tokens": 100, "tool_calls": [{"name": "invoke_subagent"}]},
+                    {"step_index": 2, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-02T09:31:00Z", "content": "/gravity-architect spec ux"},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T09:31:10Z", "model": "gemini-4-neon", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 50, "tool_calls": [{"name": "read_file"}]},
+                ],
+            )
+            _write_subagent(brain / cid, sub_pre_plan, "planner", "Pre Planner", spawn_step=1)
+            _write_transcript(
+                brain / sub_pre_plan,
+                [{"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T09:30:15Z", "model": "gemini-4-neon", "input_tokens": 2_000, "cache_read_tokens": 0, "output_tokens": 200, "tool_calls": [{"name": "finish"}]}],
+            )
+            _write_subagent(brain / cid, sub_pre_rev, "code_review", "Pre Reviewer", spawn_step=1)
+            _write_transcript(
+                brain / sub_pre_rev,
+                [{"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-02T09:30:20Z", "model": "gemini-4-neon", "input_tokens": 3_000, "cache_read_tokens": 0, "output_tokens": 300, "tool_calls": [{"name": "finish"}]}],
+            )
+
+            start_active_capture(cid, start_step=0, label="pre-arch-child", source="manual", store_dir=store)
+            pending = list_pending_sessions(brain, hist_path, store_dir=store)
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["current_phase"], "Conception")
+
+            metrics = collect_run_metrics(cid, brain, CATALOG_PATH, from_step=0, store_dir=store)
+            ms = metrics["milestones"]
+            self.assertEqual(ms["mode"], "4_phases")
+            self.assertEqual(ms["current_phase"], "Conception")
+            by_pid = {p["id"]: p for p in ms["phases"]}
+            self.assertEqual(by_pid["conception"]["tokens"], 7_150)
+            self.assertEqual(by_pid["conception"]["agents"], 3)
+            self.assertEqual(by_pid["planification"]["tokens"], 0)
+            self.assertEqual(by_pid["production"]["tokens"], 0)
+            self.assertEqual(by_pid["validation"]["tokens"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

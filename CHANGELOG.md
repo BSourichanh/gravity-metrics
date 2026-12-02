@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Verrouillage Cas B `4_phases` & ancrage `/gravity-workflow` en `Production` (`TASK-UX-18`):**
+  - Durci `is_architect = is_gravity and clean_prompt.lower().startswith("/gravity-architect")` (excluant `/gravity-architect` nu/consultatif) et exposé `"is_workflow": is_gravity and clean_prompt.lower().startswith("/gravity-workflow")` sur `USER_INPUT` dans `plugin/metrics/transcript_index.py::_get_transcript_index` (`< 800` lignes).
+  - Étendu `plugin/metrics/milestone_analyzer.py::_PLAN_PROMPT_RE` à `(?:handoff|tasks?|plan)`, verrouillé `is_4_phases = has_architect` dans `_analyze_milestones_window`, inclus `e.get("is_workflow")` dans `tool_prod_steps`, borné les signaux `Planification`/`Production` à `step_index >= first_arch_step` lorsque `first_arch_step is not None` (`< 800` lignes), et mis à jour `tests/test_session_continuity_and_phases.py` + `tests/test_capture_start_and_pending.py` (Cas B consultatif).
+
 ### Added
 - **SPI-1 `by_workspace`, Project Tokens, Context Pressure KPIs & Confinement Hardening (`TASK-AUD-02`):**
   - Extended `plugin/scripts/dashboard_provider.py` (`_aggregate_by_project`, `_aggregate_by_workspace`, `_compute_kpis`, `get_metrics_view`, `get_session_detail_view`, `get_audit_detail_view`, `main`) with `total_tokens`/`useful_tokens`/`workspace_kind` in `by_project`, real proportional `by_workspace` breakdown, `max_context_tokens`/`context_alerts_count`/`context_critical_count` in `kpis`, `ctx.get("gravity_home")` support, pre-read rejection of `<root_id>:code/` in `audit-detail`, and `truncated: True` + re-looping budget enforcement in `session-detail` (keeping `dashboard_provider.py` under `800` lines).

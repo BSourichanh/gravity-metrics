@@ -79,7 +79,7 @@ class TestCaptureStartAndPending(unittest.TestCase):
             cases = [
                 ("ac400001-1111-4111-8111-111111111111", "architect_auto", "/gravity-architect spec ux", "Conception"),
                 ("ac400002-1111-4111-8111-111111111111", "workflow_auto", "/gravity-workflow analyze bug", "Production"),
-                ("ac400003-1111-4111-8111-111111111111", "manual", "/gravity-architect audit ro", "Conception"),
+                ("ac400003-1111-4111-8111-111111111111", "manual", "/gravity-architect audit ro", "Production"),
             ]
             for cid, source, prompt, _ in cases:
                 _write_transcript(
