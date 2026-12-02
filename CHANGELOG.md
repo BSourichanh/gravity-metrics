@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Extended `plugin/scripts/dashboard_provider.py` (`_compute_kpis`, `_derive_pending_states_ro`, `get_metrics_view`) with `avg_tokens_per_session`, `avg_useful_tokens_per_session`, preserved `milestones` and `window_mode` in `pending_sessions`, 4-axis `analytics` (`by_agent_type`, `by_phase`, `by_session_mode`, `by_model`), and `audit_links_by_session` in strict read-only `< 450_000` B.
 
 ### Changed
+- **Extraction modulaire `plugin/metrics/purge.py` (`TASK-UX-23`):**
+  - Extrait `PURGE_SCOPES`, `apply_purge`, `_purge_all_reports`, `_purge_session_signals`, `_refresh_or_remove_project_signal`, `_is_active_capture_running` et les helpers associés de `plugin/metrics/store.py` vers `plugin/metrics/purge.py` (`< 300` lignes, zéro cycle d'import), avec ré-export complet depuis `plugin/metrics/store.py` (`< 760` lignes).
 - **Moteur Durée Active, Union Multi-Agents, Historique & Rapports (`TASK-MET-04`):**
   - Ajouté `is_active_step_gap`, `append_active_interval`, `merge_active_intervals` et `intervals_duration_s` dans `plugin/metrics/transcript_index.py`, excluant les attentes `USER_INPUT` et `SYSTEM_MESSAGE` hors tâches background (`sender=.../task-*` ou `Task id "..."`) du calcul de `active_s` tout en exposant `_active_intervals` en interne (cap `120.0s`, `lifespan_s` et `idle_gap_s` préservés).
   - Étendu `plugin/metrics/collector.py` (`_aggregate_bucket` et `collect_run_metrics`) pour calculer `active_s` par bucket et par session via l'union fusionnée des intervalles actifs (`active_s <= wall_clock_s`) et `parallelism_factor = round(max(1.0, sum_agent_active_s / active_s), 2)`.
