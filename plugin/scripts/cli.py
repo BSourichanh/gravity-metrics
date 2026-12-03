@@ -24,6 +24,7 @@ from metrics import (  # noqa: E402
     ignore_session,
     list_gravity_conversations,
     list_pending_sessions,
+    load_active_captures,
     load_history,
     load_ignored_sessions,
     load_session_for_inspect,
@@ -37,10 +38,12 @@ from metrics import (  # noqa: E402
     render_terminal_table,
     resolve_conversation_id_in_brain,
     resolve_store_paths,
+    slugify_label,
     start_active_capture,
     unignore_session,
     update_session_metadata,
 )
+from metrics.provider_cache import load_history_cached, resolve_active_capture_target  # noqa: E402
 from metrics.store import PURGE_SCOPES, apply_purge, reopen_session_metrics  # noqa: E402
 
 DEFAULT_CATALOG_PATH = PLUGIN_ROOT / "config" / "pricing_catalog.json"
@@ -420,14 +423,48 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     brain_dir = args.brain_dir.expanduser()
     catalog_path = args.catalog.expanduser()
     try:
-        metrics, slug = load_session_for_inspect(
+        active_captures = load_active_captures(store_dir)
+        records = load_history_cached(history_path)
+        active_match = resolve_active_capture_target(
             args.target,
-            store_dir=store_dir,
-            history_path=history_path,
-            brain_dir=brain_dir,
-            catalog_path=catalog_path,
-            pricing_profile=args.profile,
+            active_captures=active_captures,
+            records=records,
         )
+        if active_match is not None:
+            cid, cap = active_match
+            if not (brain_dir / cid).is_dir():
+                raise FileNotFoundError(f"Conversation introuvable : {cid} dans {brain_dir}")
+            eff_full = bool(cap.get("full_conversation") is True)
+            eff_from_step: Optional[int] = None
+            if not eff_full:
+                if isinstance(cap.get("from_step"), int) and not isinstance(cap.get("from_step"), bool):
+                    eff_from_step = cap["from_step"]
+                elif isinstance(cap.get("start_step"), int) and not isinstance(cap.get("start_step"), bool):
+                    eff_from_step = cap["start_step"]
+            cap_label = str(cap.get("label") or "").strip()
+            metrics = collect_run_metrics(
+                root_id=cid,
+                brain_dir=brain_dir,
+                pricing_catalog_path=catalog_path,
+                pricing_profile=args.profile,
+                label=cap_label,
+                gravity_window=not eff_full,
+                full_conversation=eff_full,
+                from_step=eff_from_step if not eff_full else None,
+                project=str(cap.get("project") or "").strip(),
+                store_dir=store_dir,
+                session_mode=cap.get("session_mode"),
+            )
+            slug = slugify_label(cap_label, f"session-{cid[:8]}")
+        else:
+            metrics, slug = load_session_for_inspect(
+                args.target,
+                store_dir=store_dir,
+                history_path=history_path,
+                brain_dir=brain_dir,
+                catalog_path=catalog_path,
+                pricing_profile=args.profile,
+            )
     except (ValueError, FileNotFoundError) as exc:
         return _emit_error(args, str(exc))
     if args.json:
