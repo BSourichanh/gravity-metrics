@@ -16,6 +16,7 @@ if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
 _tr_reader = importlib.import_module("_shared.transcript_reader")
+_token_eff = importlib.import_module("_shared.token_efficiency")
 extract_shell_nonzero_code = _tr_reader.extract_shell_nonzero_code
 parse_iso_ts = _tr_reader.parse_iso_ts
 
@@ -46,81 +47,7 @@ from .prompt_classifier import (
     parse_architect_archive_prompt,
 )
 
-try:
-    from .technical_signals import TechnicalSignalAccumulator, _percentile_sorted
-except ImportError:
-    _COMPACT_CMD_RE = re.compile(r"^/compact(?::[a-z0-9_-]+)?(?:\s|$)", re.IGNORECASE)
-
-    def _percentile_sorted(sorted_vals: List[int], pct: float) -> int:
-        if not sorted_vals:
-            return 0
-        idx = min(len(sorted_vals) - 1, max(0, math.ceil(pct * len(sorted_vals)) - 1))
-        return int(sorted_vals[idx])
-
-    def _extract_thinking_chars(raw_thinking: Any) -> int:
-        if isinstance(raw_thinking, str):
-            return len(raw_thinking)
-        if isinstance(raw_thinking, list):
-            return sum(
-                len(it) if isinstance(it, str) else len(str(it.get("text") or it.get("thinking") or ""))
-                for it in raw_thinking
-                if isinstance(it, (str, dict))
-            )
-        if isinstance(raw_thinking, dict):
-            return len(str(raw_thinking.get("text") or raw_thinking.get("thinking") or ""))
-        return 0
-
-    class TechnicalSignalAccumulator:  # type: ignore[no-redef]
-        def __init__(self) -> None:
-            self.thinking_calls = 0
-            self.thinking_chars = 0
-            self.compaction_count = 0
-            self._prev_ctx = 0
-            self._just_compacted = False
-            self._prev_dt: Optional[datetime] = None
-            self.latency_samples_ms: List[int] = []
-
-        def feed(self, obj: Dict[str, Any], dt: Optional[datetime] = None) -> None:
-            eff_dt = dt if dt is not None else parse_iso_ts(obj.get("created_at"))
-            if eff_dt is not None:
-                if self._prev_dt is not None:
-                    delta_s = (eff_dt - self._prev_dt).total_seconds()
-                    if 0.0 < delta_s <= 600.0:
-                        self.latency_samples_ms.append(int(round(delta_s * 1000.0)))
-                self._prev_dt = eff_dt
-            stype = obj.get("type")
-            if stype == "USER_INPUT":
-                if _COMPACT_CMD_RE.match(extract_user_request_text(str(obj.get("content") or ""))):
-                    self.compaction_count += 1
-                    self._just_compacted = True
-                return
-            if stype != "PLANNER_RESPONSE":
-                return
-            t_chars = _extract_thinking_chars(obj.get("thinking"))
-            if t_chars > 0:
-                self.thinking_calls += 1
-                self.thinking_chars += t_chars
-            ctx = int(obj.get("input_tokens") or 0) + int(obj.get("cache_read_tokens") or 0)
-            if ctx > 0:
-                if self._prev_ctx > 40_000 and ctx < 0.55 * self._prev_ctx and not self._just_compacted:
-                    self.compaction_count += 1
-                self._just_compacted = False
-                self._prev_ctx = ctx
-
-        def finalize(self, *, include_samples: bool = True) -> Dict[str, Any]:
-            sorted_ms = sorted(self.latency_samples_ms)
-            out: Dict[str, Any] = {
-                "thinking_calls": self.thinking_calls,
-                "thinking_chars": self.thinking_chars,
-                "thinking_est_tokens": self.thinking_chars // 4,
-                "compaction_count": self.compaction_count,
-                "latency_avg_ms": round(sum(sorted_ms) / len(sorted_ms), 1) if sorted_ms else 0.0,
-                "latency_p50_ms": _percentile_sorted(sorted_ms, 0.50),
-                "latency_p95_ms": _percentile_sorted(sorted_ms, 0.95),
-            }
-            if include_samples:
-                out["_latency_samples_ms"] = list(self.latency_samples_ms)
-            return out
+from .technical_signals import TechnicalSignalAccumulator, _percentile_sorted
 
 
 try:
@@ -284,6 +211,10 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
             "has_gravity_cmd": False,
             "last_ts": None,
             "max_step_index": None,
+            "auto_compact_count": 0,
+            "manual_compact_count": 0,
+            "compaction_count": 0,
+            "efficiency": _token_eff.finalize_efficiency(_token_eff.new_efficiency_acc()),
             "entries": [],
         }
 
@@ -305,6 +236,7 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
     last_ts: Optional[str] = None
     max_step_index: Optional[int] = None
     entries: List[Dict[str, Any]] = []
+    eff_acc = _token_eff.new_efficiency_acc()
 
     try:
         with tpath.open("r", encoding="utf-8", errors="replace") as fh:
@@ -318,6 +250,7 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
                     continue
                 if not isinstance(obj, dict):
                     continue
+                _token_eff.update_efficiency_acc(eff_acc, obj)
                 step_type = str(obj.get("type") or "")
                 raw_step = obj.get("step_index")
                 step_idx = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
@@ -422,6 +355,7 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
     except OSError:
         pass
 
+    eff_final = _token_eff.finalize_efficiency(eff_acc)
     result = {
         "exists": True,
         "mtime": mtime,
@@ -429,6 +363,10 @@ def _get_transcript_index(transcript_path: Union[Path, str]) -> Dict[str, Any]:
         "has_gravity_cmd": has_gravity_cmd,
         "last_ts": last_ts,
         "max_step_index": max_step_index,
+        "auto_compact_count": eff_final["auto_compact_count"],
+        "manual_compact_count": eff_final["manual_compact_count"],
+        "compaction_count": eff_final["compaction_count"],
+        "efficiency": eff_final,
         "entries": entries,
     }
     if cache_key:

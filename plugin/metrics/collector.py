@@ -403,7 +403,15 @@ def collect_run_metrics(
         )
         by_workspace[ws_name] = agg
 
-    tech_agg = aggregate_technical_signals(enriched_agents)
+    root_ag = nodes_by_id[root_id]
+    root_useful_tokens = int(root_ag["input_tokens"]) + int(root_ag["output_tokens"])
+    total_useful_tokens = total_in + total_out
+    tech_agg = aggregate_technical_signals(
+        enriched_agents,
+        root_id=root_id,
+        root_useful_tokens=root_useful_tokens,
+        total_useful_tokens=total_useful_tokens,
+    )
     diaulos_agg = merge_diaulos_metrics([ag.get("_diaulos") for ag in enriched_agents])
 
     dup_groups_map: Dict[Tuple[Optional[str], str, str], List[Dict[str, Any]]] = defaultdict(list)
@@ -547,15 +555,19 @@ def collect_run_metrics(
             "thinking_calls": tech_agg["thinking_calls"],
             "thinking_chars": tech_agg["thinking_chars"],
             "thinking_est_tokens": tech_agg["thinking_est_tokens"],
+            "auto_compact_count": tech_agg["auto_compact_count"],
+            "manual_compact_count": tech_agg["manual_compact_count"],
             "compaction_count": tech_agg["compaction_count"],
             "latency_avg_ms": tech_agg["latency_avg_ms"],
             "latency_p50_ms": tech_agg["latency_p50_ms"],
             "latency_p95_ms": tech_agg["latency_p95_ms"],
+            "efficiency": tech_agg["efficiency"],
             "user_turns": diaulos_agg["user_turns"],
             "peer_turns_in": diaulos_agg["peer_turns_in"],
             "peer_turns_out": diaulos_agg["peer_turns_out"],
         },
         "technical_signals": tech_agg,
+        "efficiency": tech_agg["efficiency"],
         "diaulos": diaulos_agg,
         "by_category": by_category,
         "by_model": by_model,

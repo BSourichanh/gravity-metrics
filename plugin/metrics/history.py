@@ -15,6 +15,7 @@ if str(_PLUGIN_ROOT) not in sys.path:
 
 _atomic_io = importlib.import_module("_shared.atomic_io")
 _file_lock = importlib.import_module("_shared.file_lock")
+_token_eff = importlib.import_module("_shared.token_efficiency")
 
 from .collector import _fmt_iso_utc, slugify_label
 from .pricing import SCHEMA_VERSION, extract_record_tokens, safe_int
@@ -123,6 +124,29 @@ def to_session_record(
         if isinstance(data, dict)
     }
     tech_sig = metrics.get("technical_signals") or s
+    eff_raw = metrics.get("efficiency") or s.get("efficiency") or (tech_sig.get("efficiency") if isinstance(tech_sig, dict) else None)
+    auto_c = int(
+        tech_sig.get("auto_compact_count")
+        if isinstance(tech_sig, dict) and tech_sig.get("auto_compact_count") is not None
+        else ((eff_raw.get("auto_compact_count") if isinstance(eff_raw, dict) else 0) or 0)
+    )
+    manual_c = int(
+        tech_sig.get("manual_compact_count")
+        if isinstance(tech_sig, dict) and tech_sig.get("manual_compact_count") is not None
+        else ((eff_raw.get("manual_compact_count") if isinstance(eff_raw, dict) else 0) or 0)
+    )
+    comp_c = int(
+        tech_sig.get("compaction_count")
+        if isinstance(tech_sig, dict) and tech_sig.get("compaction_count") is not None
+        else ((eff_raw.get("compaction_count") if isinstance(eff_raw, dict) else 0) or 0)
+    )
+    if isinstance(eff_raw, dict):
+        eff_out = dict(eff_raw)
+    else:
+        eff_out = _token_eff.finalize_efficiency(_token_eff.new_efficiency_acc())
+        eff_out["auto_compact_count"] = auto_c
+        eff_out["manual_compact_count"] = manual_c
+        eff_out["compaction_count"] = comp_c
     ms_raw = metrics.get("milestones") or {}
     ms_compact = None
     if isinstance(ms_raw, dict) and isinstance(ms_raw.get("phases"), list):
@@ -174,7 +198,10 @@ def to_session_record(
         "workspace_kinds": workspace_kinds,
         "thinking_calls": int(tech_sig.get("thinking_calls") or 0),
         "thinking_est_tokens": int(tech_sig.get("thinking_est_tokens") or 0),
-        "compaction_count": int(tech_sig.get("compaction_count") or 0),
+        "auto_compact_count": auto_c,
+        "manual_compact_count": manual_c,
+        "compaction_count": comp_c,
+        "efficiency": eff_out,
         "latency_avg_ms": float(tech_sig.get("latency_avg_ms") or 0.0),
         "latency_p50_ms": int(tech_sig.get("latency_p50_ms") or 0),
         "latency_p95_ms": int(tech_sig.get("latency_p95_ms") or 0),
@@ -393,6 +420,9 @@ def build_recorded_index(
             ),
             "user_inputs": safe_int(raw_ui) if (raw_ui is not None and not isinstance(raw_ui, bool)) else None,
             "root_last_step_index": raw_rls if _is_int_step(raw_rls) else None,
+            "auto_compact_count": safe_int(rec.get("auto_compact_count")),
+            "manual_compact_count": safe_int(rec.get("manual_compact_count")),
+            "compaction_count": safe_int(rec.get("compaction_count")),
         }
         max_ep, max_iso = record_max_timestamp(rec)
         cand_key = (1 if status == "archived" else 0, max_ep, max_iso, idx)

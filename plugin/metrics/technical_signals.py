@@ -2,9 +2,18 @@
 """Extraction et agrégation des signaux techniques (thinking, compactions, latences) (100 % stdlib)."""
 
 from datetime import datetime, timezone
+import importlib
 import math
+from pathlib import Path
 import re
+import sys
 from typing import Any, Dict, Iterable, List, Optional
+
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(_PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_ROOT))
+
+_token_eff = importlib.import_module("_shared.token_efficiency")
 
 _COMPACT_CMD_RE = re.compile(r"^/compact(?::[a-z0-9_-]+)?(?:\s|$)", re.IGNORECASE)
 _USER_REQ_OPEN = "<USER_REQUEST>"
@@ -72,9 +81,19 @@ class TechnicalSignalAccumulator:
         self._just_compacted = False
         self._prev_dt: Optional[datetime] = None
         self.latency_samples_ms: List[int] = []
+        self.eff_acc: Dict[str, Any] = _token_eff.new_efficiency_acc()
+
+    @property
+    def auto_compact_count(self) -> int:
+        return int(self.eff_acc.get("auto_compact_count") or 0)
+
+    @property
+    def manual_compact_count(self) -> int:
+        return int(self.eff_acc.get("manual_compact_count") or 0)
 
     def feed(self, obj: Dict[str, Any], dt: Optional[datetime] = None) -> None:
         """Consomme une entrée JSON de transcript dans la fenêtre courante."""
+        _token_eff.update_efficiency_acc(self.eff_acc, obj)
         eff_dt = dt if dt is not None else _parse_iso_dt(obj.get("created_at"))
         if eff_dt is not None:
             if self._prev_dt is not None:
@@ -84,6 +103,9 @@ class TechnicalSignalAccumulator:
             self._prev_dt = eff_dt
 
         step_type = obj.get("type")
+        if step_type == "CHECKPOINT":
+            self._just_compacted = True
+            return
         if step_type == "USER_INPUT":
             user_txt = _extract_user_text_for_compact(str(obj.get("content") or ""))
             if _COMPACT_CMD_RE.match(user_txt):
@@ -111,20 +133,32 @@ class TechnicalSignalAccumulator:
             self._prev_ctx = ctx
 
     def finalize(self, *, include_samples: bool = True) -> Dict[str, Any]:
-        """Calcule les agrégats thinking, compaction et latences (avg, p50, p95)."""
+        """Calcule les agrégats thinking, compaction, latences et efficacité token."""
         sorted_ms = sorted(self.latency_samples_ms)
         avg_ms = round(sum(sorted_ms) / len(sorted_ms), 1) if sorted_ms else 0.0
+        eff = _token_eff.finalize_efficiency(self.eff_acc)
+        auto_c = int(eff["auto_compact_count"])
+        manual_c = int(eff["manual_compact_count"])
+        eff_comp = int(eff["compaction_count"])
         out: Dict[str, Any] = {
             "thinking_calls": self.thinking_calls,
             "thinking_chars": self.thinking_chars,
             "thinking_est_tokens": self.thinking_chars // 4,
-            "compaction_count": self.compaction_count,
+            "auto_compact_count": auto_c,
+            "manual_compact_count": manual_c,
+            "compaction_count": eff_comp if eff_comp > 0 else self.compaction_count,
             "latency_avg_ms": avg_ms,
             "latency_p50_ms": _percentile_sorted(sorted_ms, 0.50),
             "latency_p95_ms": _percentile_sorted(sorted_ms, 0.95),
+            "efficiency": eff,
         }
         if include_samples:
             out["_latency_samples_ms"] = list(self.latency_samples_ms)
+            out["_eff_acc"] = {
+                **{k: v for k, v in self.eff_acc.items() if k not in ("recent_steps", "context_samples", "error_breakdown")},
+                "context_samples": list(self.eff_acc["context_samples"]),
+                "error_breakdown": dict(self.eff_acc["error_breakdown"]),
+            }
         return out
 
 
@@ -137,23 +171,108 @@ def extract_technical_signals(steps: Iterable[Dict[str, Any]]) -> Dict[str, Any]
     return acc.finalize(include_samples=False)
 
 
-def aggregate_technical_signals(agents: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
-    """Agrège les signaux techniques de tous les agents d'une session."""
-    t_calls = 0
-    t_chars = 0
-    t_est = 0
-    compactions = 0
+def _merge_agent_efficiency(
+    agents: List[Dict[str, Any]],
+    *,
+    root_id: Optional[str] = None,
+    root_useful_tokens: Optional[int] = None,
+    total_useful_tokens: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Agrège les accumulateurs d'efficacité token sur tous les agents d'une session."""
+    merged = _token_eff.new_efficiency_acc()
+    root_ag: Optional[Dict[str, Any]] = None
+    for ag in agents:
+        if root_id and ag.get("conversation_id") == root_id:
+            root_ag = ag
+            break
+        if not root_id and ag.get("parent_id") is None and ag.get("depth") == 0:
+            root_ag = ag
+            break
+
+    sum_keys = (
+        "auto_compact_count", "manual_compact_count",
+        "productive_new_tokens", "meta_new_tokens", "text_only_new_tokens",
+        "mutation_count", "model_switch_count", "model_switch_uncached_tokens",
+        "cache_spike_count", "cache_spike_uncached_tokens", "turns_over_250k_count",
+    )
+    fallback_samples: List[int] = []
+    fallback_last_ctx = 0
+    for ag in agents:
+        raw_acc = ag.get("_eff_acc") if isinstance(ag.get("_eff_acc"), dict) else None
+        raw_eff = ag.get("efficiency") if isinstance(ag.get("efficiency"), dict) else None
+        src = raw_acc or raw_eff
+        if src is None:
+            continue
+        for k in sum_keys:
+            merged[k] += int(src.get(k) or 0)
+        merged["max_context_tokens"] = max(merged["max_context_tokens"], int(src.get("max_context_tokens") or 0))
+        if raw_acc is not None:
+            merged["context_turns"] += int(raw_acc.get("context_turns") or 0)
+            merged["context_sum"] += int(raw_acc.get("context_sum") or 0)
+        elif raw_eff is not None:
+            avg_c = int(raw_eff.get("avg_context_tokens") or 0)
+            pts = raw_eff.get("context_series") or []
+            turns_est = len(pts) if isinstance(pts, list) and pts else (1 if avg_c > 0 else 0)
+            merged["context_turns"] += turns_est
+            merged["context_sum"] += avg_c * turns_est
+        err = src.get("error_breakdown")
+        if isinstance(err, dict):
+            for ek in ("api_503", "hook_denial", "tool_error"):
+                merged["error_breakdown"][ek] += int(err.get(ek) or 0)
+        if root_ag is None:
+            merged["image_reads_root_count"] += int(src.get("image_reads_root_count") or 0)
+        samps = src.get("context_samples") if raw_acc is not None else src.get("context_series")
+        if isinstance(samps, list) and samps and not fallback_samples:
+            fallback_samples = [int(v) for v in samps]
+            fallback_last_ctx = int(src.get("last_context_tokens") or fallback_samples[-1])
+
+    if root_ag is not None:
+        r_src = (
+            root_ag.get("_eff_acc")
+            if isinstance(root_ag.get("_eff_acc"), dict)
+            else (root_ag.get("efficiency") if isinstance(root_ag.get("efficiency"), dict) else {})
+        )
+        merged["image_reads_root_count"] = int(r_src.get("image_reads_root_count") or 0)
+        r_samps = r_src.get("context_samples") if "_eff_acc" in root_ag else r_src.get("context_series")
+        if isinstance(r_samps, list) and r_samps:
+            merged["context_samples"] = [int(v) for v in r_samps]
+            merged["last_context_tokens"] = int(r_src.get("last_context_tokens") or merged["context_samples"][-1])
+    if not merged["context_samples"] and fallback_samples:
+        merged["context_samples"] = fallback_samples
+        merged["last_context_tokens"] = fallback_last_ctx
+
+    return _token_eff.finalize_efficiency(
+        merged,
+        root_useful_tokens=root_useful_tokens,
+        total_useful_tokens=total_useful_tokens,
+    )
+
+
+def aggregate_technical_signals(
+    agents: Iterable[Dict[str, Any]],
+    *,
+    root_id: Optional[str] = None,
+    root_useful_tokens: Optional[int] = None,
+    total_useful_tokens: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Agrège les signaux techniques et l'efficacité token de tous les agents d'une session."""
+    t_calls = t_chars = t_est = auto_compacts = manual_compacts = compactions = 0
     samples_ms: List[int] = []
     fallback_p50: List[int] = []
     fallback_p95: List[int] = []
     fallback_avg: List[float] = []
+    agent_list: List[Dict[str, Any]] = []
 
     for ag in agents:
         if not isinstance(ag, dict):
             continue
+        agent_list.append(ag)
         t_calls += int(ag.get("thinking_calls") or 0)
         t_chars += int(ag.get("thinking_chars") or 0)
         t_est += int(ag.get("thinking_est_tokens") or 0)
+        ag_eff = ag.get("_eff_acc") if isinstance(ag.get("_eff_acc"), dict) else (ag.get("efficiency") if isinstance(ag.get("efficiency"), dict) else {})
+        auto_compacts += int(ag.get("auto_compact_count") if ag.get("auto_compact_count") is not None else (ag_eff.get("auto_compact_count") or 0))
+        manual_compacts += int(ag.get("manual_compact_count") if ag.get("manual_compact_count") is not None else (ag_eff.get("manual_compact_count") or 0))
         compactions += int(ag.get("compaction_count") or 0)
         raw_samples = ag.get("_latency_samples_ms")
         if isinstance(raw_samples, list) and raw_samples:
@@ -175,18 +294,24 @@ def aggregate_technical_signals(agents: Iterable[Dict[str, Any]]) -> Dict[str, A
         p95_ms = max(fallback_p95)
         samples_count = len(fallback_p95)
     else:
-        avg_ms = 0.0
-        p50_ms = 0
-        p95_ms = 0
-        samples_count = 0
+        avg_ms, p50_ms, p95_ms, samples_count = 0.0, 0, 0, 0
 
+    eff_agg = _merge_agent_efficiency(
+        agent_list,
+        root_id=root_id,
+        root_useful_tokens=root_useful_tokens,
+        total_useful_tokens=total_useful_tokens,
+    )
     return {
         "thinking_calls": t_calls,
         "thinking_chars": t_chars,
         "thinking_est_tokens": t_est,
+        "auto_compact_count": auto_compacts,
+        "manual_compact_count": manual_compacts,
         "compaction_count": compactions,
         "latency_avg_ms": avg_ms,
         "latency_p50_ms": p50_ms,
         "latency_p95_ms": p95_ms,
         "latency_samples_count": samples_count,
+        "efficiency": eff_agg,
     }
