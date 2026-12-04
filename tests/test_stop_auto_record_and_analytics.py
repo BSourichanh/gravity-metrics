@@ -19,12 +19,15 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from metrics import (  # noqa: E402
+    apply_remove,
     archive_conversation,
     classify_agent,
     list_audits,
     load_active_captures,
     load_history,
+    load_ignored_sessions,
     read_audit,
+    record_session_meta,
     start_active_capture,
 )
 
@@ -142,7 +145,7 @@ class TestStopAutoRecordAndAnalytics(unittest.TestCase):
             self.assertEqual(json.loads(proc_nocap.stdout), {})
             self.assertEqual(load_history(hist_path), [])
 
-            # Active capture without Validation marker (still in Production) -> does nothing
+            # Active capture with tool_calls >= 1 (still in Production, no Validation marker) -> silent upsert & keeps capture active
             start_active_capture(cid, start_step=0, label="stop-test-run", project="gravity-metrics", store_dir=store)
             proc_prod = _run_stop_hook(
                 json.dumps({"fullyIdle": True, "conversationId": cid, "transcriptPath": str(tpath)}),
@@ -151,10 +154,13 @@ class TestStopAutoRecordAndAnalytics(unittest.TestCase):
             )
             self.assertEqual(proc_prod.returncode, 0)
             self.assertEqual(json.loads(proc_prod.stdout), {})
-            self.assertEqual(load_history(hist_path), [])
+            recs_prod = load_history(hist_path)
+            self.assertEqual(len(recs_prod), 1)
+            self.assertEqual(recs_prod[0]["label"], "stop-test-run")
+            self.assertEqual(recs_prod[0]["total_tokens"], 2_600)
             self.assertIn(cid, load_active_captures(store))
 
-            # Add Validation step WITH error -> must NOT auto-record
+            # Add Validation step WITH error -> must NOT update existing record
             _write_transcript(
                 brain / cid,
                 [
@@ -170,9 +176,9 @@ class TestStopAutoRecordAndAnalytics(unittest.TestCase):
             )
             self.assertEqual(proc_err.returncode, 0)
             self.assertEqual(json.loads(proc_err.stdout), {})
-            self.assertEqual(load_history(hist_path), [])
+            self.assertEqual(load_history(hist_path)[0]["total_tokens"], 2_600)
 
-            # Clean Validation + payload error flag -> still blocked
+            # Clean Validation + payload error flag -> still blocked from updating
             _write_transcript(
                 brain / cid,
                 [
@@ -188,9 +194,9 @@ class TestStopAutoRecordAndAnalytics(unittest.TestCase):
                 brain,
             )
             self.assertEqual(json.loads(proc_pay_err.stdout), {})
-            self.assertEqual(load_history(hist_path), [])
+            self.assertEqual(load_history(hist_path)[0]["total_tokens"], 2_600)
 
-            # Clean Validation + fullyIdle=True + 0 error -> silently archives and pops active_captures
+            # Clean window + fullyIdle=True + 0 error -> silently upserts and keeps active_captures open
             proc_ok = _run_stop_hook(
                 json.dumps({"fullyIdle": True, "conversationId": cid, "transcriptPath": str(tpath)}),
                 store,
@@ -202,10 +208,9 @@ class TestStopAutoRecordAndAnalytics(unittest.TestCase):
             self.assertEqual(len(recs), 1)
             self.assertEqual(recs[0]["label"], "stop-test-run")
             self.assertEqual(recs[0]["total_tokens"], 3_650)
-            self.assertNotIn(cid, load_active_captures(store))
+            self.assertIn(cid, load_active_captures(store))
 
-            # Subsequent update_sealed when active capture re-opened on same window updates without duplicate
-            start_active_capture(cid, start_step=0, label="stop-test-run", project="gravity-metrics", store_dir=store)
+            # Subsequent Stop on same still-active window updates without duplicate and keeps capture active
             _write_transcript(
                 brain / cid,
                 [
@@ -225,6 +230,7 @@ class TestStopAutoRecordAndAnalytics(unittest.TestCase):
             recs_after = load_history(hist_path)
             self.assertEqual(len(recs_after), 1)
             self.assertEqual(recs_after[0]["total_tokens"], 4_100)
+            self.assertIn(cid, load_active_captures(store))
 
     def test_classify_agent_native_antigravity_subagents(self) -> None:
         self.assertEqual(classify_agent("general", "Implémenter le module"), "build")
@@ -399,7 +405,7 @@ class TestStopAutoRecordAndAnalytics(unittest.TestCase):
             brain = root / "brain"
             hist_path = store / "data" / "history.jsonl"
 
-            # 1) Validation command BEFORE last_prod_step -> must NOT seal prematurely
+            # 1) Clean window with edit_file (no post-prod validation) -> auto-records silently & keeps capture active
             cid1 = "st050001-1111-4111-8111-111111111111"
             t1 = _write_transcript(
                 brain / cid1,
@@ -413,10 +419,10 @@ class TestStopAutoRecordAndAnalytics(unittest.TestCase):
             start_active_capture(cid1, start_step=0, label="pre-prod-val", store_dir=store)
             proc1 = _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid1, "transcriptPath": str(t1)}), store, brain)
             self.assertEqual(proc1.returncode, 0)
-            self.assertEqual(load_history(hist_path), [])
+            self.assertEqual(len(load_history(hist_path)), 1)
             self.assertIn(cid1, load_active_captures(store))
 
-            # 2) Post-prod validation returning exit code != 0 -> must NOT seal
+            # 2) Post-prod validation returning exit code != 0 -> must NOT auto-record
             cid2 = "st050002-1111-4111-8111-111111111111"
             t2 = _write_transcript(
                 brain / cid2,
@@ -430,36 +436,96 @@ class TestStopAutoRecordAndAnalytics(unittest.TestCase):
             start_active_capture(cid2, start_step=0, label="fail-val", store_dir=store)
             proc2 = _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid2, "transcriptPath": str(t2)}), store, brain)
             self.assertEqual(proc2.returncode, 0)
-            self.assertEqual(load_history(hist_path), [])
+            self.assertEqual([r["label"] for r in load_history(hist_path)], ["pre-prod-val"])
             self.assertIn(cid2, load_active_captures(store))
 
-            # 3) sync_tracking.py --ack-editorial without exit 0 -> NOT sealed; with Command exited with code 0 -> sealed
+            # 3) Failed reviewer verdict -> must NOT auto-record
             cid3 = "st050003-1111-4111-8111-111111111111"
             t3 = _write_transcript(
                 brain / cid3,
                 [
                     {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-30T10:02:00Z", "content": "/gravity-architect spec"},
                     {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:02:05Z", "model": "gemini-4-neon", "input_tokens": 1_000, "output_tokens": 100, "tool_calls": [{"name": "edit_file", "arguments": {"Path": "plugin/c.py"}}]},
-                    {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:02:10Z", "model": "gemini-4-neon", "input_tokens": 500, "output_tokens": 50, "tool_calls": [{"name": "run_command", "arguments": {"CommandLine": "python3 scripts/sync_tracking.py --ack-editorial"}}]},
+                    {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:02:10Z", "model": "gemini-4-neon", "input_tokens": 500, "output_tokens": 50, "content": json.dumps({"verdict": "FAIL", "blockers": ["échec critique"]}), "tool_calls": []},
                 ],
             )
-            start_active_capture(cid3, start_step=0, label="ack-val", store_dir=store)
-            _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid3, "transcriptPath": str(t3)}), store, brain)
-            self.assertEqual(load_history(hist_path), [])
+            start_active_capture(cid3, start_step=0, label="fail-rev", store_dir=store)
+            proc3 = _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid3, "transcriptPath": str(t3)}), store, brain)
+            self.assertEqual(proc3.returncode, 0)
+            self.assertEqual([r["label"] for r in load_history(hist_path)], ["pre-prod-val"])
 
-            _write_transcript(
-                brain / cid3,
+    def test_stop_minimal_activity_cycle_continuous_and_remove_without_ignored(self) -> None:
+        cli_script = PLUGIN_ROOT / "scripts" / "cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "store"
+            brain = root / "brain"
+            hist_path = store / "data" / "history.jsonl"
+
+            # 1) Single LLM turn without tool call (llm_calls=1, tool_calls=0) -> NO upsert
+            cid_trivial = "st060001-1111-4111-8111-111111111111"
+            t_triv = _write_transcript(
+                brain / cid_trivial,
                 [
-                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-30T10:02:00Z", "content": "/gravity-architect spec"},
-                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:02:05Z", "model": "gemini-4-neon", "input_tokens": 1_000, "output_tokens": 100, "tool_calls": [{"name": "edit_file", "arguments": {"Path": "plugin/c.py"}}]},
-                    {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-30T10:02:10Z", "model": "gemini-4-neon", "input_tokens": 500, "output_tokens": 50, "tool_calls": [{"name": "run_command", "arguments": {"CommandLine": "python3 scripts/sync_tracking.py --ack-editorial"}}]},
-                    {"step_index": 3, "type": "GENERIC", "status": "DONE", "created_at": "2026-11-30T10:02:12Z", "content": "Command exited with code 0"},
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T09:00:00Z", "content": "/gravity question"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-04T09:00:05Z", "model": "gemini-4-neon", "input_tokens": 500, "output_tokens": 50, "tool_calls": []},
                 ],
             )
-            _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid3, "transcriptPath": str(t3)}), store, brain)
-            recs = load_history(hist_path)
-            self.assertEqual(len(recs), 1)
-            self.assertEqual(recs[0]["label"], "ack-val")
+            start_active_capture(cid_trivial, start_step=0, label="trivial-run", project="ProjTest", store_dir=store)
+            p_triv = _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid_trivial, "transcriptPath": str(t_triv)}), store, brain)
+            self.assertEqual(p_triv.returncode, 0)
+            self.assertEqual(load_history(hist_path), [])
+            self.assertIn(cid_trivial, load_active_captures(store))
+
+            # 2) Second LLM turn still without tool call (llm_calls=2, tool_calls=0) -> silent upsert in cycle mode, capture kept active
+            _write_transcript(
+                brain / cid_trivial,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T09:00:00Z", "content": "/gravity question"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-04T09:00:05Z", "model": "gemini-4-neon", "input_tokens": 500, "output_tokens": 50, "tool_calls": []},
+                    {"step_index": 2, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T09:00:20Z", "content": "précision"},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-04T09:00:25Z", "model": "gemini-4-neon", "input_tokens": 600, "output_tokens": 60, "tool_calls": []},
+                ],
+            )
+            p_two_turns = _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid_trivial, "transcriptPath": str(t_triv)}), store, brain)
+            self.assertEqual(p_two_turns.returncode, 0)
+            recs_triv = load_history(hist_path)
+            self.assertEqual(len(recs_triv), 1)
+            self.assertEqual(recs_triv[0]["session_mode"], "cycle")
+            self.assertIn(cid_trivial, load_active_captures(store))
+
+            # 3) Continuous mode with tool_calls=1 -> silent upsert preserving session_mode="continuous" and active capture
+            cid_cont = "st060002-1111-4111-8111-111111111111"
+            t_cont = _write_transcript(
+                brain / cid_cont,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T09:10:00Z", "content": "/goal explore"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-04T09:10:05Z", "model": "gemini-4-neon", "input_tokens": 800, "output_tokens": 80, "tool_calls": [{"name": "read_file", "arguments": {"Path": "README.md"}}]},
+                ],
+            )
+            record_session_meta(cid_cont, project="ProjTest", session_mode="continuous", store_dir=store)
+            start_active_capture(cid_cont, start_step=0, label="cont-run", project="ProjTest", session_mode="continuous", store_dir=store)
+            p_cont = _run_stop_hook(json.dumps({"fullyIdle": True, "conversationId": cid_cont, "transcriptPath": str(t_cont)}), store, brain)
+            self.assertEqual(p_cont.returncode, 0)
+            recs_cont = [r for r in load_history(hist_path) if r["conversation_id"] == cid_cont]
+            self.assertEqual(len(recs_cont), 1)
+            self.assertEqual(recs_cont[0]["session_mode"], "continuous")
+            self.assertIn(cid_cont, load_active_captures(store))
+
+            # 4) Non-regression: apply_remove & cli.py remove MUST NOT write to ignored.json
+            removed, remaining = apply_remove("trivial-run", store_dir=store, history_path=hist_path, purge_reports=True, purge_state=True)
+            self.assertFalse(removed["already_absent"])
+            self.assertEqual(remaining, 1)
+            self.assertNotIn(cid_trivial, load_ignored_sessions(store))
+
+            proc_rm = subprocess.run(
+                [sys.executable, "-B", str(cli_script), "remove", "cont-run", "--store", str(store), "--history", str(hist_path), "--purge-reports", "--purge-state", "--json"],
+                text=True, encoding="utf-8", capture_output=True, timeout=15, check=False,
+            )
+            self.assertEqual(proc_rm.returncode, 0, proc_rm.stderr)
+            self.assertEqual(load_history(hist_path), [])
+            self.assertEqual(load_ignored_sessions(store), {})
+            self.assertNotIn(cid_cont, load_ignored_sessions(store))
 
 
 if __name__ == "__main__":

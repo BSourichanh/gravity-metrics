@@ -1180,6 +1180,165 @@ class TestDashboardProviderSpi1(unittest.TestCase):
             self.assertEqual(all_out["scope"], "all")
             self.assertIsNotNone(all_out["cleared_before_epoch"])
 
+    def test_workspace_and_repo_filters_catalog_audits_kpis_and_signature(self) -> None:
+        from metrics import save_history
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            g_home = root / "g_home"
+            m_home = g_home / "metrics"
+            brain = root / "brain"
+            ws_atelier = root / "gravity-workshop"
+            ws_alone = root / "StandaloneRepo"
+            (ws_atelier / "audits" / "agents").mkdir(parents=True)
+            (ws_alone / "audits" / "agents").mkdir(parents=True)
+
+            cid_m = "eeee1001-1111-2222-3333-000000000001"
+            cid_w = "eeee1002-1111-2222-3333-000000000002"
+            cid_s = "eeee1003-1111-2222-3333-000000000003"
+            cid_act_alone = "eeee1004-1111-2222-3333-000000000004"
+            cid_act_ws = "eeee1005-1111-2222-3333-000000000005"
+
+            records = [
+                {
+                    "conversation_id": cid_m,
+                    "status": "archived",
+                    "label": "ws-metrics-run",
+                    "detail_slug": "ws-metrics-run",
+                    "project": "gravity-workshop",
+                    "touched": ["gravity-metrics"],
+                    "workspace_share_pct": {"gravity-workshop": 40.0, "gravity-metrics": 60.0},
+                    "workspace_kinds": {"gravity-workshop": "atelier", "gravity-metrics": "code"},
+                    "primary_model": "gemini-4-neon",
+                    "input_tokens": 2_000,
+                    "cache_read_tokens": 500,
+                    "output_tokens": 500,
+                    "total_tokens": 3_000,
+                    "useful_tokens": 2_500,
+                    "cost_usd": 0.6,
+                    "llm_calls": 4,
+                    "agents": 2,
+                    "ended_at": "2026-12-04T08:00:00Z",
+                    "efficiency": {"productive_new_tokens": 1_800, "meta_new_tokens": 200, "text_only_new_tokens": 0, "mutation_count": 3},
+                },
+                {
+                    "conversation_id": cid_w,
+                    "status": "archived",
+                    "label": "ws-workflow-run",
+                    "detail_slug": "ws-workflow-run",
+                    "project": "gravity-workshop",
+                    "touched": ["gravity-workflow"],
+                    "workspace_share_pct": {"gravity-workshop": 50.0, "gravity-workflow": 50.0},
+                    "workspace_kinds": {"gravity-workshop": "atelier", "gravity-workflow": "code"},
+                    "primary_model": "gemini-3.8-flash-tiered",
+                    "input_tokens": 4_000,
+                    "cache_read_tokens": 1_000,
+                    "output_tokens": 1_000,
+                    "total_tokens": 6_000,
+                    "useful_tokens": 5_000,
+                    "cost_usd": 0.4,
+                    "llm_calls": 6,
+                    "agents": 3,
+                    "ended_at": "2026-12-04T08:30:00Z",
+                    "efficiency": {"productive_new_tokens": 3_500, "meta_new_tokens": 500, "text_only_new_tokens": 0, "mutation_count": 5},
+                },
+                {
+                    "conversation_id": cid_s,
+                    "status": "archived",
+                    "label": "standalone-run",
+                    "detail_slug": "standalone-run",
+                    "project": "StandaloneRepo",
+                    "primary_model": "gemini-3.8-flash-tiered",
+                    "input_tokens": 1_000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 200,
+                    "total_tokens": 1_200,
+                    "useful_tokens": 1_200,
+                    "cost_usd": 0.1,
+                    "llm_calls": 2,
+                    "agents": 1,
+                    "ended_at": "2026-12-03T10:00:00Z",
+                },
+            ]
+            save_history(m_home / "data" / "history.jsonl", records)
+            record_session_meta(cid_m, cwd=str(ws_atelier), project="gravity-workshop", store_dir=m_home)
+            record_session_meta(cid_w, cwd=str(ws_atelier), project="gravity-workshop", store_dir=m_home)
+            record_session_meta(cid_s, cwd=str(ws_alone), project="StandaloneRepo", store_dir=m_home)
+
+            _write_transcript(brain / cid_act_ws, [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T09:00:00Z", "content": "/gravity active ws"}])
+            _write_transcript(brain / cid_act_alone, [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T08:50:00Z", "content": "/gravity active alone"}])
+            record_session_meta(cid_act_ws, cwd=str(ws_atelier), project="gravity-workshop", store_dir=m_home)
+            record_session_meta(cid_act_alone, cwd=str(ws_alone), project="StandaloneRepo", store_dir=m_home)
+            start_active_capture(cid_act_alone, start_step=0, label="active-standalone", project="StandaloneRepo", store_dir=m_home)
+            start_active_capture(cid_act_ws, start_step=0, label="active-ws-metrics", project="gravity-metrics", store_dir=m_home)
+
+            (ws_atelier / "audits" / "agents" / "2026-12-04-audit-metrics.md").write_text(f"# Audit Metrics\n\nVerdict : PASS\n\nSession `{cid_m}`.\n", encoding="utf-8")
+            (ws_atelier / "audits" / "agents" / "2026-12-03-audit-workflow.md").write_text(f"# Audit Workflow\n\nVerdict : PASS\n\nSession `{cid_w}`.\n", encoding="utf-8")
+            (ws_alone / "audits" / "agents" / "2026-12-02-audit-standalone.md").write_text(f"# Audit Standalone\n\nVerdict : PASS\n\nSession `{cid_s}`.\n", encoding="utf-8")
+
+            ctx = {"metrics_home": str(m_home), "brain_dir": str(brain), "audits_dirs": [str(ws_atelier / "audits"), str(ws_alone / "audits")]}
+            env_clean = {"GRAVITY_HOME": str(g_home), "GRAVITY_METRICS_HOME": str(m_home)}
+
+            # 1) Unfiltered view exposes sorted workspaces, default_workspace, repos_by_workspace
+            v_all = _invoke(["--view", "metrics", "--json"], stdin_obj={"params": {}, "context": ctx}, env_extra=env_clean)
+            self.assertEqual(v_all["workspaces"], ["gravity-workshop", "StandaloneRepo"])
+            self.assertEqual(v_all["default_workspace"], "gravity-workshop")
+            self.assertEqual(v_all["repos_by_workspace"]["gravity-workshop"], ["gravity-metrics", "gravity-workflow", "gravity-workshop"])
+            self.assertEqual(v_all["repos_by_workspace"]["StandaloneRepo"], ["StandaloneRepo"])
+            self.assertEqual(v_all["total_matching"], 3)
+
+            # 2) Workspace filter (repo="" vs repo="all" are equivalent on results)
+            v_ws = _invoke(["--view", "metrics", "--json"], stdin_obj={"params": {"workspace": "gravity-workshop"}, "context": ctx}, env_extra=env_clean)
+            v_ws_all_repo = _invoke(["--view", "metrics", "--json"], stdin_obj={"params": {"workspace": "gravity-workshop", "repo": "all"}, "context": ctx}, env_extra=env_clean)
+            for view_ws in (v_ws, v_ws_all_repo):
+                self.assertEqual(view_ws["total_matching"], 2)
+                self.assertEqual([r["label"] for r in view_ws["records"]], ["ws-workflow-run", "ws-metrics-run"])
+                self.assertEqual(view_ws["kpis"]["sessions_count"], 2)
+                self.assertEqual(view_ws["kpis"]["total_tokens"], 9_000)
+                self.assertEqual([s["conversation_id"] for s in view_ws["active_sessions"]], [cid_act_ws])
+                self.assertEqual([a["filename"] for a in view_ws["audits"]], ["2026-12-04-audit-metrics.md", "2026-12-03-audit-workflow.md"])
+                self.assertEqual([p["project"] for p in view_ws["by_project"]], ["gravity-workshop"])
+                self.assertEqual({w["workspace"] for w in view_ws["by_workspace"]}, {"gravity-workshop", "gravity-metrics", "gravity-workflow"})
+            self.assertNotEqual(v_ws["signature"], v_ws_all_repo["signature"])
+
+            # 3) Workspace + specific repo via CLI flags (--workspace, --repo)
+            v_repo = _invoke(
+                ["--view", "metrics", "--workspace", "gravity-workshop", "--repo", "gravity-metrics", "--json"],
+                stdin_obj={"params": {}, "context": ctx},
+                env_extra=env_clean,
+            )
+            self.assertEqual(v_repo["total_matching"], 1)
+            self.assertEqual([r["label"] for r in v_repo["records"]], ["ws-metrics-run"])
+            self.assertEqual(v_repo["kpis"]["sessions_count"], 1)
+            self.assertEqual(v_repo["kpis"]["total_tokens"], 3_000)
+            self.assertEqual(v_repo["efficiency"]["productive_new_tokens"], 1_800)
+            self.assertEqual(list(v_repo["analytics"]["by_model"].keys()), ["gemini-4-neon"])
+            self.assertEqual([s["conversation_id"] for s in v_repo["active_sessions"]], [cid_act_ws])
+            self.assertEqual([a["filename"] for a in v_repo["audits"]], ["2026-12-04-audit-metrics.md"])
+            self.assertEqual(set(v_repo["audit_links_by_session"].keys()), {cid_m})
+
+            # 4) Signature cache fast-path and invalidation on workspace/repo change
+            v_repo_cached = _invoke(
+                ["--view", "metrics", "--workspace", "gravity-workshop", "--repo", "gravity-metrics", "--since-signature", v_repo["signature"], "--json"],
+                stdin_obj={"params": {}, "context": ctx},
+                env_extra=env_clean,
+            )
+            self.assertEqual(v_repo_cached, {"changed": False, "unchanged": True, "signature": v_repo["signature"]})
+            v_repo_changed = _invoke(
+                ["--view", "metrics", "--workspace", "gravity-workshop", "--repo", "gravity-workflow", "--since-signature", v_repo["signature"], "--json"],
+                stdin_obj={"params": {}, "context": ctx},
+                env_extra=env_clean,
+            )
+            self.assertTrue(v_repo_changed["changed"])
+            self.assertEqual([r["label"] for r in v_repo_changed["records"]], ["ws-workflow-run"])
+            self.assertEqual(v_repo_changed["active_sessions"], [])
+            self.assertEqual([a["filename"] for a in v_repo_changed["audits"]], ["2026-12-03-audit-workflow.md"])
+
+            # 5) Backwards compatibility with legacy `project` filter
+            v_proj = _invoke(["--view", "metrics", "--json"], stdin_obj={"params": {"project": "StandaloneRepo"}, "context": ctx}, env_extra=env_clean)
+            self.assertEqual(v_proj["total_matching"], 1)
+            self.assertEqual([r["label"] for r in v_proj["records"]], ["standalone-run"])
+
 
 if __name__ == "__main__":
     unittest.main()

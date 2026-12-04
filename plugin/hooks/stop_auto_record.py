@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hook Stop Gravity Metrics : filet d'auto-clôture silencieuse en Validation (fail-safe, exit 0)."""
+"""Hook Stop Gravity Metrics : auto-enregistrement silencieux par upsert (fail-safe, exit 0)."""
 
 import importlib
 import json
@@ -17,7 +17,6 @@ _hook_rt = importlib.import_module("_shared.hook_runtime")
 _tr_reader = importlib.import_module("_shared.transcript_reader")
 
 _ERROR_STOP_REASONS = ("error", "fail", "abort", "cancel", "interrupt")
-_VALIDATION_CMD_TOKENS = ("validate.py", "audit_ecosystem.py", "ecosystem_install.py")
 _SHELL_EXIT_HEADER_RE = re.compile(r"^(?:Command exited with code|Exit code)\s+(-?\d+)\b", re.MULTILINE | re.IGNORECASE)
 
 
@@ -61,25 +60,17 @@ def _payload_has_error(payload: Dict[str, Any]) -> bool:
 def _window_error_or_validation_state(
     tpath: Path,
     *,
-    cid: str,
-    brain_dir: Path,
     start_line_idx: int,
     end_line_idx: Optional[int],
-    win_info: Dict[str, Any],
+    cid: str = "",
+    brain_dir: Optional[Path] = None,
+    win_info: Optional[Dict[str, Any]] = None,
 ) -> tuple[bool, bool]:
-    """Retourne `(window_clean, has_validation_marker)` en un passage sur le transcript."""
-    from metrics.agent_tree import (
-        _discover_direct_subagent_children,
-        _is_spawn_in_window,
-        discover_workflow_children,
-    )
-    from metrics.milestone_analyzer import _analyze_milestones_window, _is_prod_subagent
-    from metrics.prompt_classifier import (
-        _extract_shell_command_str,
-        _is_reviewer_verdict_failed,
-    )
+    """Retourne `(window_clean, has_min_activity)` en un passage sur le transcript indexé/fenêtré."""
+    from metrics.prompt_classifier import _is_reviewer_verdict_failed
     from metrics.transcript_index import _get_transcript_index
 
+    _ = (cid, brain_dir, win_info)
     win_entries = [
         e for e in (_get_transcript_index(tpath).get("entries") or [])
         if e["line_idx"] >= start_line_idx
@@ -93,39 +84,10 @@ def _window_error_or_validation_state(
     ):
         return False, False
 
-    apply_win = bool(
-        win_info.get("has_gravity_anchor") or win_info.get("mode") != "full_conversation"
-    )
-    wf_children = [
-        c for c in discover_workflow_children(cid, brain_dir)
-        if not apply_win or _is_spawn_in_window(c.get("spawn_step_index"), None, None, win_info)
-    ]
-    subagent_children = [
-        s for s in _discover_direct_subagent_children(brain_dir / cid)
-        if not apply_win
-        or _is_spawn_in_window(
-            s.get("spawn_step_index"),
-            None,
-            str(brain_dir / s["conversation_id"] / ".system_generated" / "logs" / "transcript.jsonl"),
-            win_info,
-        )
-    ]
-    prod_subagents = [s for s in subagent_children if _is_prod_subagent(s)]
-    sig = _analyze_milestones_window(
-        win_entries,
-        root_links=[],
-        bridge_agents=[],
-        wf_agents=wf_children,
-        prod_subagents=prod_subagents,
-        pending_jobs=[],
-        subagent_agents=subagent_children,
-    )
-    last_prod_step = sig.get("last_prod_step")
-
+    llm_calls = 0
+    tool_calls = 0
     last_planner_raw: Optional[Dict[str, Any]] = None
     last_generic_raw: Optional[Dict[str, Any]] = None
-    explicit_validation_cmd = False
-    pending_val_cmd = False
     with tpath.open("r", encoding="utf-8", errors="replace") as fh:
         for line_idx, raw_line in enumerate(fh):
             if line_idx < start_line_idx:
@@ -142,40 +104,14 @@ def _window_error_or_validation_state(
             if not isinstance(obj, dict):
                 continue
             stype = obj.get("type")
-            si = obj.get("step_index")
             if stype == "PLANNER_RESPONSE":
                 last_planner_raw = obj
-                pending_val_cmd = False
-                after_prod = last_prod_step is None or (isinstance(si, int) and si > last_prod_step)
-                if after_prod:
-                    for tc in obj.get("tool_calls") or []:
-                        if not isinstance(tc, dict):
-                            continue
-                        tname = str(tc.get("name") or "").strip().lower()
-                        if tname in ("run_command", "execute_command", "bash", "shell"):
-                            cmd = _extract_shell_command_str(tc).lower()
-                            if any(tok in cmd for tok in _VALIDATION_CMD_TOKENS) or (
-                                "sync_tracking.py" in cmd and "--ack-editorial" in cmd
-                            ):
-                                pending_val_cmd = True
-                                break
+                llm_calls += 1
+                tool_calls += sum(
+                    1 for tc in (obj.get("tool_calls") or ()) if isinstance(tc, dict)
+                )
             elif stype == "GENERIC":
                 last_generic_raw = obj
-                exit_code = _extract_shell_exit_code(obj.get("content"))
-                if (
-                    isinstance(last_prod_step, int)
-                    and isinstance(si, int)
-                    and si > last_prod_step
-                    and exit_code is not None
-                    and exit_code != 0
-                ):
-                    return False, False
-                if pending_val_cmd:
-                    if exit_code is not None and exit_code != 0:
-                        return False, False
-                    if exit_code == 0 and obj.get("status") == "DONE":
-                        explicit_validation_cmd = True
-                    pending_val_cmd = False
 
     if _is_reviewer_verdict_failed(last_planner_raw):
         return False, False
@@ -184,7 +120,42 @@ def _window_error_or_validation_state(
         if last_code is not None and last_code != 0:
             return False, False
 
-    return True, bool(sig.get("has_verif_activity") or explicit_validation_cmd)
+    return True, (tool_calls >= 1 or llm_calls >= 2)
+
+
+def _preserve_active_capture(
+    store_dir: Path,
+    cid: str,
+    active_cap: Dict[str, Any],
+    *,
+    label: str = "",
+    project: str = "",
+    session_mode: Optional[str] = None,
+) -> None:
+    """Conserve l'entrée `active_captures.json` active après upsert silencieux."""
+    from metrics.lifecycle import (
+        _atomic_write_json,
+        _now_iso_utc,
+        _read_json_dict,
+        normalize_session_mode,
+        state_file_lock,
+    )
+
+    cap_path = store_dir / "active_captures.json"
+    restored = dict(active_cap)
+    if label and not str(restored.get("label") or "").strip():
+        restored["label"] = label
+    if project and not str(restored.get("project") or "").strip():
+        restored["project"] = project
+    if session_mode:
+        restored["session_mode"] = normalize_session_mode(session_mode)
+    restored["updated_at"] = _now_iso_utc()
+    with state_file_lock(cap_path):
+        raw = _read_json_dict(cap_path)
+        captures = raw.get("captures") if isinstance(raw.get("captures"), dict) else {}
+        if not isinstance(captures.get(cid), dict):
+            captures[cid] = restored
+            _atomic_write_json(cap_path, {"schema_version": 1, "captures": captures})
 
 
 def _maybe_auto_record(payload: Dict[str, Any]) -> None:
@@ -213,15 +184,23 @@ def _maybe_auto_record(payload: Dict[str, Any]) -> None:
     if tpath is None or not tpath.is_file():
         return
 
-    raw_step = active_cap.get("start_step")
-    from_step = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
-    win = resolve_gravity_window(tpath, current_prompt_is_metrics=False, from_step=from_step)
+    eff_full = active_cap.get("full_conversation") is True
+    raw_step = active_cap.get("from_step")
+    if not isinstance(raw_step, int) or isinstance(raw_step, bool):
+        raw_step = active_cap.get("start_step")
+    from_step = None if eff_full else (raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None)
+    win = resolve_gravity_window(
+        tpath,
+        current_prompt_is_metrics=False,
+        full_conversation=eff_full,
+        from_step=from_step,
+    )
     if win.get("window_empty"):
         return
 
     start_line_idx = int(win.get("start_line_idx") or 0)
     end_line_idx = win.get("end_line_idx")
-    clean_ok, has_validation = _window_error_or_validation_state(
+    clean_ok, has_min_activity = _window_error_or_validation_state(
         tpath,
         cid=cid,
         brain_dir=brain_dir,
@@ -229,17 +208,27 @@ def _maybe_auto_record(payload: Dict[str, Any]) -> None:
         end_line_idx=end_line_idx,
         win_info=win,
     )
-    if not (clean_ok and has_validation):
+    if not (clean_ok and has_min_activity):
         return
 
-    archive_conversation(
+    saved_rec, _, _ = archive_conversation(
         cid,
         store_dir=store_dir,
         history_path=history_path,
         brain_dir=brain_dir,
         catalog_path=PLUGIN_ROOT / "config" / "pricing_catalog.json",
-        gravity_window=True,
+        gravity_window=not eff_full,
+        full_conversation=eff_full,
+        from_step=from_step,
         update_sealed=True,
+    )
+    _preserve_active_capture(
+        store_dir,
+        cid,
+        active_cap,
+        label=str(saved_rec.get("label") or "").strip(),
+        project=str(saved_rec.get("project") or "").strip(),
+        session_mode=str(saved_rec.get("session_mode") or "").strip() or None,
     )
 
 

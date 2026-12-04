@@ -354,17 +354,105 @@ def _brain_stat_tokens(brain_dir: Optional[Path]) -> List[str]:
         return []
 
 
+def _extract_str_tokens(val: Any) -> List[str]:
+    if isinstance(val, str):
+        return [s] if (s := val.strip()) else []
+    if isinstance(val, dict):
+        return [str(k).strip() for k in val if str(k).strip()]
+    if isinstance(val, (list, tuple, set)):
+        out: List[str] = []
+        for elem in val:
+            if isinstance(elem, str) and elem.strip():
+                out.append(elem.strip())
+            elif isinstance(elem, dict) and (name := str(elem.get("repo") or elem.get("name") or elem.get("workspace") or elem.get("project") or "").strip()):
+                out.append(name)
+        return out
+    return []
+
+
+def _item_workspace(item: Dict[str, Any], session_meta: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
+    if ws := str(item.get("workspace") or "").strip():
+        return ws
+    cid = str(item.get("conversation_id") or "").strip()
+    cwd = str(item.get("cwd") or ((session_meta or {}).get(cid) or {}).get("cwd") or "").strip()
+    if cwd and (name := Path(cwd).name.strip()):
+        return name
+    return str(item.get("project") or "").strip()
+
+
+def _item_repos(item: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -> List[str]:
+    seen, out = set(), []
+    for src in ((item, extra) if isinstance(extra, dict) else (item,)):
+        for key in ("project", "repo", "repository", "repos", "touched", "touched_repos", "bridge_workspaces", "workspace_kinds", "workspace_share_pct"):
+            for tok in _extract_str_tokens(src.get(key)):
+                if (cf := tok.casefold()) not in seen:
+                    seen.add(cf)
+                    out.append(tok)
+    return out
+
+
+def _build_workspace_catalog(
+    *, all_records: Sequence[Dict[str, Any]], active_raw: Sequence[Dict[str, Any]],
+    pending_raw: Sequence[Dict[str, Any]], ignored_raw: Sequence[Dict[str, Any]],
+    session_meta: Dict[str, Dict[str, Any]], active_captures: Dict[str, Dict[str, Any]], audits_bundle: Dict[str, Any],
+) -> Tuple[List[str], str, Dict[str, List[str]]]:
+    ws_counts: Dict[str, Counter] = defaultdict(Counter)
+    repo_counts: Dict[str, Dict[str, Counter]] = defaultdict(lambda: defaultdict(Counter))
+
+    def _reg(raw_ws: str, item: Optional[Dict[str, Any]] = None, extra: Optional[Dict[str, Any]] = None) -> None:
+        if not (ws := raw_ws.strip()):
+            return
+        ws_cf = ws.casefold()
+        ws_counts[ws_cf][ws] += 1
+        if item is not None:
+            for r in _item_repos(item, extra):
+                repo_counts[ws_cf][r.casefold()][r] += 1
+
+    for rec in all_records:
+        _reg(_item_workspace(rec, session_meta), rec)
+    for item in (*active_raw, *pending_raw, *ignored_raw):
+        _reg(_item_workspace(item, session_meta), item, active_captures.get(str(item.get("conversation_id") or "").strip()))
+    for meta in session_meta.values():
+        cwd = str(meta.get("cwd") or "").strip()
+        _reg(Path(cwd).name.strip() if cwd else str(meta.get("project") or ""), meta)
+    for entry in (*(audits_bundle.get("roots") or ()), *(audits_bundle.get("audits") or ())):
+        if isinstance(entry, dict):
+            _reg(str(entry.get("workspace") or ""))
+
+    _pick = lambda cnts: min(cnts.items(), key=lambda kv: (-kv[1], kv[0] != kv[0].lower(), kv[0]))[0]
+    ws_canon = {cf: _pick(cnts) for cf, cnts in ws_counts.items()}
+    workspaces = sorted(ws_canon.values(), key=lambda s: (s.casefold(), s))
+    repos_by_workspace = {ws: sorted((_pick(c) for c in repo_counts.get(ws.casefold(), {}).values()), key=lambda s: (s.casefold(), s)) for ws in workspaces}
+
+    default_ws = ""
+    if active_raw and (cand := _item_workspace(active_raw[0], session_meta)):
+        default_ws = ws_canon.get(cand.casefold(), cand)
+    elif all_records:
+        latest = max(enumerate(all_records), key=lambda iv: (str(iv[1].get("ended_at") or iv[1].get("archived_at") or iv[1].get("started_at") or iv[1].get("added_at") or ""), iv[0]))[1]
+        if cand := _item_workspace(latest, session_meta):
+            default_ws = ws_canon.get(cand.casefold(), cand)
+    elif session_meta:
+        lm = max(session_meta.values(), key=lambda m: str(m.get("updated_at") or m.get("started_at") or ""))
+        cwd = str(lm.get("cwd") or "").strip()
+        if cand := (Path(cwd).name.strip() if cwd else str(lm.get("project") or "").strip()):
+            default_ws = ws_canon.get(cand.casefold(), cand)
+    if not default_ws and workspaces:
+        default_ws = workspaces[0]
+    return workspaces, default_ws, repos_by_workspace
+
+
 def get_metrics_view(
-    *, project: str = "", limit: int = DEFAULT_LIMIT, q: str = "", since_signature: str = "",
+    *, project: str = "", workspace: str = "", repo: str = "", limit: int = DEFAULT_LIMIT, q: str = "", since_signature: str = "",
     m_home: Path, audits_dirs: Optional[List[Path]] = None, brain_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    eff_limit, project_clean, q_clean = _clamp_limit(limit), project.strip(), q.strip()
+    eff_limit, project_clean, ws_clean, repo_clean, q_clean = _clamp_limit(limit), project.strip(), workspace.strip(), repo.strip(), q.strip()
     eff_brain = Path(brain_dir).expanduser().resolve() if brain_dir is not None else None
     history_path, md_path, purge_path = m_home / "data" / "history.jsonl", m_home / "METRICS.md", m_home / PURGE_STATE_FILENAME
     session_meta = load_session_meta(m_home)
     ws_dirs = _workspace_dirs_from_meta(session_meta)
     sig = _short_digest([
-        str(m_home), str(eff_brain) if eff_brain is not None else "", project_clean.casefold(), eff_limit, q_clean.casefold(),
+        str(m_home), str(eff_brain) if eff_brain is not None else "",
+        project_clean.casefold(), ws_clean.casefold(), repo_clean.casefold(), eff_limit, q_clean.casefold(),
         _stat_token(history_path), _stat_token(m_home / "active_captures.json"), _stat_token(m_home / "ignored.json"),
         _stat_token(m_home / "session_meta.json"), _stat_token(purge_path), _stat_token(md_path), _stat_token(eff_brain),
         *_brain_stat_tokens(eff_brain), *_audit_stat_tokens(audits_dirs, ws_dirs),
@@ -377,23 +465,56 @@ def get_metrics_view(
     active_captures, ignored_map, purge_state = load_active_captures(m_home), load_ignored_sessions(m_home), load_purge_state(m_home)
     audits_bundle = list_audits_bundle(records=all_records, audits_dir=audits_dirs, workspace_dirs=ws_dirs if audits_dirs is None else None, include_cwd=False)
     proj_cf, q_cf = project_clean.casefold(), q_clean.casefold()
-    _match_f = lambda item: (not proj_cf or str(item.get("project") or "").strip().casefold() == proj_cf) and _matches_query(item, q_cf)
+    ws_cf = "" if ws_clean.casefold() in ("", "all") else ws_clean.casefold()
+    repo_cf = "" if repo_clean.casefold() in ("", "all") else repo_clean.casefold()
+
+    def _match_f(item: Dict[str, Any], *, extra: Optional[Dict[str, Any]] = None) -> bool:
+        if proj_cf and str(item.get("project") or "").strip().casefold() != proj_cf:
+            return False
+        if ws_cf and _item_workspace(item, session_meta).casefold() != ws_cf:
+            return False
+        if repo_cf and repo_cf not in {r.casefold() for r in _item_repos(item, extra)}:
+            return False
+        return _matches_query(item, q_cf)
+
     filtered = [r for r in all_records if _match_f(r)]
     pending_raw, ignored_raw = _derive_pending_states_ro(records=all_records, active_captures=active_captures, ignored_map=ignored_map, session_meta=session_meta, brain_dir=eff_brain, m_home=m_home, history_path=history_path)
     active_raw = build_active_sessions(active_captures=active_captures, records=all_records, session_meta=session_meta, brain_dir=eff_brain)
+    workspaces, default_workspace, repos_by_workspace = _build_workspace_catalog(
+        all_records=all_records, active_raw=active_raw, pending_raw=pending_raw, ignored_raw=ignored_raw,
+        session_meta=session_meta, active_captures=active_captures, audits_bundle=audits_bundle,
+    )
+    matching_cids = {str(r.get("conversation_id") or "").strip() for r in filtered if str(r.get("conversation_id") or "").strip()}
+
+    def _match_audit(audit: Dict[str, Any]) -> bool:
+        a_ws = str(audit.get("workspace") or "").strip().casefold()
+        if ws_cf and a_ws != ws_cf:
+            return False
+        if repo_cf:
+            if a_ws == repo_cf or repo_cf in {r.casefold() for r in _item_repos(audit)}:
+                return True
+            return any(
+                isinstance(ls, dict) and ((str(ls.get("conversation_id") or "").strip() in matching_cids) or str(ls.get("project") or "").strip().casefold() == repo_cf)
+                for ls in (audit.get("linked_sessions") or ())
+            )
+        return True
+
+    filtered_audits = [a for a in audits_bundle["audits"] if _match_audit(a)] if (ws_cf or repo_cf) else audits_bundle["audits"]
+    filtered_index_audits = [ia for ia in audits_bundle["index_audits"] if str(ia.get("workspace") or "").strip().casefold() == ws_cf] if ws_cf else audits_bundle["index_audits"]
     payload: Dict[str, Any] = {
         "available": True, "changed": True, "unchanged": False, "signature": sig,
         "metrics_home": str(m_home), "metrics_md_uri": _file_uri_if_exists(md_path),
-        "filters": {"project": project_clean, "limit": eff_limit, "q": q_clean},
+        "filters": {"project": project_clean, "workspace": ws_clean, "repo": repo_clean, "limit": eff_limit, "q": q_clean},
         "total_records": len(all_records), "total_matching": len(filtered), "truncated": False,
         "kpis": _compute_kpis(filtered), "efficiency": _summarize_efficiency(filtered), "analytics": build_analytics(filtered),
         "projects": sorted(_canonical_projects_map(all_records).values(), key=lambda s: (s.casefold(), s)),
+        "workspaces": workspaces, "default_workspace": default_workspace, "repos_by_workspace": repos_by_workspace,
         "by_project": _aggregate_by_project(filtered), "by_workspace": _aggregate_by_workspace(filtered),
         "records": list(reversed(filtered))[:eff_limit], "active_captures": active_captures,
-        "active_sessions": [s for s in active_raw if _match_f(s)],
+        "active_sessions": [s for s in active_raw if _match_f(s, extra=active_captures.get(str(s.get("conversation_id") or "").strip()))],
         "pending_sessions": [p for p in pending_raw if _match_f(p)], "ignored_sessions": [i for i in ignored_raw if _match_f(i)],
-        "audits": audits_bundle["audits"], "index_audit": audits_bundle["index_audit"], "index_audits": audits_bundle["index_audits"],
-        "audit_links_by_session": build_audit_links_by_session(audits_bundle["audits"]),
+        "audits": filtered_audits, "index_audit": filtered_index_audits[0] if filtered_index_audits else None, "index_audits": filtered_index_audits,
+        "audit_links_by_session": build_audit_links_by_session(filtered_audits),
         "purge_state": purge_state, "warnings": warnings,
     }
     return _enforce_payload_budget(payload, ("records", "audits", "pending_sessions", "ignored_sessions", "active_sessions"))
@@ -595,7 +716,7 @@ def get_live_meta_view(*, m_home: Path, since_signature: str = "", raw_m_home: O
 def main(argv: Optional[Sequence[str]] = None) -> int:
     _hook_rt.configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Gravity Metrics SPI-1 dashboard provider")
-    for name, kw in (("--view", {"default": ""}), ("--since-signature", {"default": ""}), ("--project", {"default": None}), ("--limit", {"type": int, "default": None}), ("--q", {"default": None}), ("--target", {"default": None}), ("--path", {"default": None}), ("--action", {"default": ""}), ("--scope", {"default": None}), ("--confirm", {"action": "store_true"}), ("--payload", {"default": ""}), ("--metrics-home", {"default": None}), ("--gravity-home", {"default": None}), ("--brain-dir", {"default": None}), ("--json", {"action": "store_true"})):
+    for name, kw in (("--view", {"default": ""}), ("--since-signature", {"default": ""}), ("--project", {"default": None}), ("--workspace", {"default": None}), ("--repo", {"default": None}), ("--limit", {"type": int, "default": None}), ("--q", {"default": None}), ("--target", {"default": None}), ("--path", {"default": None}), ("--action", {"default": ""}), ("--scope", {"default": None}), ("--confirm", {"action": "store_true"}), ("--payload", {"default": ""}), ("--metrics-home", {"default": None}), ("--gravity-home", {"default": None}), ("--brain-dir", {"default": None}), ("--json", {"action": "store_true"})):
         parser.add_argument(name, **kw)
     args = parser.parse_args(argv)
     params, ctx = _read_request_payload(args.payload)
@@ -619,7 +740,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.view == "audit-detail":
         out = get_audit_detail_view(args.path or args.target or str(params.get("path") or params.get("audit_id") or ""), m_home=m_home, audits_dirs=audits_dirs)
     elif args.view in ("metrics", ""):
-        out = get_metrics_view(project=args.project if args.project is not None else str(params.get("project") or ""), limit=args.limit if args.limit is not None else params.get("limit", DEFAULT_LIMIT), q=args.q if args.q is not None else str(params.get("q") or ""), since_signature=args.since_signature, m_home=m_home, audits_dirs=audits_dirs, brain_dir=brain_dir)
+        out = get_metrics_view(
+            project=args.project if args.project is not None else str(params.get("project") or ""),
+            workspace=args.workspace if args.workspace is not None else str(params.get("workspace") or ""),
+            repo=args.repo if args.repo is not None else str(params.get("repo") or ""),
+            limit=args.limit if args.limit is not None else params.get("limit", DEFAULT_LIMIT),
+            q=args.q if args.q is not None else str(params.get("q") or ""),
+            since_signature=args.since_signature, m_home=m_home, audits_dirs=audits_dirs, brain_dir=brain_dir,
+        )
     else:
         out = {"available": False, "error": f"Unknown view: {args.view!r}"}
     sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
