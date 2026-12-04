@@ -1339,6 +1339,88 @@ class TestDashboardProviderSpi1(unittest.TestCase):
             self.assertEqual(v_proj["total_matching"], 1)
             self.assertEqual([r["label"] for r in v_proj["records"]], ["standalone-run"])
 
+    def test_records_expose_workspace_and_purge_workspace_action(self) -> None:
+        from metrics import save_history
+        from metrics.provider_cache import clear_history_cache, load_history_cached
+
+        scripts_dir = str(PLUGIN_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import dashboard_provider as dp  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            g_home = root / "g_home"
+            m_home = g_home / "metrics"
+            brain = root / "brain"
+            hist_path = m_home / "data" / "history.jsonl"
+            reports_dir = m_home / "reports"
+            reports_dir.mkdir(parents=True, exist_ok=True)
+
+            cid_1 = "aaaa2001-1111-2222-3333-000000000001"
+            cid_2 = "aaaa2002-1111-2222-3333-000000000002"
+            cid_3 = "aaaa2003-1111-2222-3333-000000000003"
+            save_history(
+                hist_path,
+                [
+                    {
+                        "conversation_id": cid_1, "status": "archived", "label": "ws1-meta",
+                        "detail_slug": "ws1-meta", "project": "Repo1", "ended_at": "2026-12-04T08:00:00Z",
+                    },
+                    {
+                        "conversation_id": cid_2, "status": "archived", "label": "ws1-proj",
+                        "detail_slug": "ws1-proj", "project": "WS-One", "ended_at": "2026-12-04T08:10:00Z",
+                    },
+                    {
+                        "conversation_id": cid_3, "status": "archived", "label": "ws2-keep",
+                        "detail_slug": "ws2-keep", "project": "Repo2", "ended_at": "2026-12-04T08:20:00Z",
+                    },
+                ],
+            )
+            record_session_meta(cid_1, cwd=str(root / "WS-One"), project="Repo1", store_dir=m_home)
+            record_session_meta(cid_3, cwd=str(root / "WS-Two"), project="Repo2", store_dir=m_home)
+            for slug in ("ws1-meta", "ws1-proj", "ws2-keep"):
+                (reports_dir / f"{slug}.json").write_text(json.dumps({"label": slug}), encoding="utf-8")
+
+            clear_history_cache()
+            view = dp.get_metrics_view(m_home=m_home, brain_dir=brain)
+            by_lbl = {r["label"]: r for r in view["records"]}
+            self.assertEqual(by_lbl["ws1-meta"]["workspace"], "WS-One")
+            self.assertEqual(by_lbl["ws1-proj"]["workspace"], "WS-One")
+            self.assertEqual(by_lbl["ws2-keep"]["workspace"], "WS-Two")
+
+            # Le cache LRU ne doit pas avoir été muté en place par l'enrichissement lecture seule
+            cached_recs = load_history_cached(hist_path, [])
+            self.assertTrue(all("workspace" not in rec for rec in cached_recs))
+
+            # Rejet fail-closed si workspace vide
+            bad = dp.run_action("purge", {"scope": "workspace", "workspace": "  ", "confirm": True}, m_home=m_home, brain_dir=brain)
+            self.assertFalse(bad["ok"])
+
+            # Purge ciblée via CLI --workspace (args.action)
+            ctx = {"metrics_home": str(m_home), "brain_dir": str(brain)}
+            env_clean = {"GRAVITY_HOME": str(g_home), "GRAVITY_METRICS_HOME": str(m_home)}
+            cli_res = _invoke(
+                ["--action", "purge", "--scope", "workspace", "--workspace", "WS-One", "--confirm", "--json"],
+                stdin_obj={"params": {}, "context": ctx},
+                env_extra=env_clean,
+            )
+            self.assertTrue(cli_res["ok"])
+            self.assertEqual(cli_res["scope"], "workspace")
+            self.assertEqual(cli_res["counts"]["history_records"], 2)
+            self.assertFalse((reports_dir / "ws1-meta.json").exists())
+            self.assertFalse((reports_dir / "ws1-proj.json").exists())
+            self.assertTrue((reports_dir / "ws2-keep.json").is_file())
+            self.assertFalse((m_home / "ignored.json").exists())
+
+            # Purge via run_action direct sur WS-Two (workspace vide déjà purgé -> 0 puis WS-Two)
+            act_res = dp.run_action("purge", {"scope": "workspace", "workspace": "ws-two", "confirm": True}, m_home=m_home, brain_dir=brain)
+            self.assertTrue(act_res["ok"])
+            self.assertEqual(act_res["counts"]["history_records"], 1)
+            self.assertEqual(load_history(hist_path), [])
+            self.assertFalse((reports_dir / "ws2-keep.json").exists())
+            self.assertFalse((m_home / "ignored.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

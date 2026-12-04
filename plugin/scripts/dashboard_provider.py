@@ -510,7 +510,7 @@ def get_metrics_view(
         "projects": sorted(_canonical_projects_map(all_records).values(), key=lambda s: (s.casefold(), s)),
         "workspaces": workspaces, "default_workspace": default_workspace, "repos_by_workspace": repos_by_workspace,
         "by_project": _aggregate_by_project(filtered), "by_workspace": _aggregate_by_workspace(filtered),
-        "records": list(reversed(filtered))[:eff_limit], "active_captures": active_captures,
+        "records": [{**r, "workspace": _item_workspace(r, session_meta)} for r in list(reversed(filtered))[:eff_limit]], "active_captures": active_captures,
         "active_sessions": [s for s in active_raw if _match_f(s, extra=active_captures.get(str(s.get("conversation_id") or "").strip()))],
         "pending_sessions": [p for p in pending_raw if _match_f(p)], "ignored_sessions": [i for i in ignored_raw if _match_f(i)],
         "audits": filtered_audits, "index_audit": filtered_index_audits[0] if filtered_index_audits else None, "index_audits": filtered_index_audits,
@@ -627,7 +627,8 @@ def run_action(action: str, params: Dict[str, Any], *, m_home: Path, brain_dir: 
             scope = params.get("scope").strip().lower() if isinstance(params.get("scope"), str) else ""
             if scope not in PURGE_SCOPES:
                 raise ValueError(f"Invalid purge scope {params.get('scope')!r} (expected: {', '.join(PURGE_SCOPES)}).")
-            return {"ok": True, "action": clean_act, **apply_purge(scope, store_dir=store_dir, brain_dir=brain_dir, history_path=history_path), "message": f"Purge '{scope}' effectuée."}
+            ws_param = str(params.get("workspace") or "").strip()
+            return {"ok": True, "action": clean_act, **apply_purge(scope, store_dir=store_dir, brain_dir=brain_dir, history_path=history_path, workspace=ws_param), "message": f"Purge '{scope}' effectuée."}
         raise ValueError(f"Unsupported action: {action!r}")
     except (FileNotFoundError, KeyError, ValueError, RuntimeError, TimeoutError) as exc:
         return {"ok": False, "action": clean_act, "error": str(exc), "message": str(exc)}
@@ -725,7 +726,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     brain_dir = Path(args.brain_dir).expanduser().resolve() if args.brain_dir else (Path(str(ctx["brain_dir"])).expanduser().resolve() if ctx.get("brain_dir") else default_brain_dir())
 
     if args.action:
-        for k, v in (("target", args.target), ("scope", args.scope)):
+        for k, v in (("target", args.target), ("scope", args.scope), ("workspace", args.workspace)):
             if v is not None:
                 params[k] = v
         if args.confirm:

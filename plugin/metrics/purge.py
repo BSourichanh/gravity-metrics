@@ -26,15 +26,20 @@ from .lifecycle import (
     clear_session_meta,
     load_ignored_sessions,
     load_purge_state,
+    load_session_meta,
+    pop_active_capture,
     prune_active_captures,
     record_suppressed_cids,
+    remove_session_meta,
     save_purge_state,
 )
 from .markdown_report import render_metrics_markdown
 from .pricing import default_brain_dir, default_store_dir
+from .prompt_classifier import slugify_label
 from .transcript_index import _get_transcript_index
 
-PURGE_SCOPES = ("history", "pending", "ignored", "all")
+PURGE_SCOPES = ("history", "pending", "ignored", "workspace", "all")
+_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def _normalize_signal_slug(project: str) -> str:
@@ -211,6 +216,49 @@ def _is_active_capture_running(brain_dir: Path, cid: str) -> bool:
     return next((str(e["status"]) for e in reversed(tx.get("entries") or []) if e.get("status")), "") == "RUNNING"
 
 
+def _resolve_record_workspace(rec: Dict[str, Any], session_meta: Dict[str, Dict[str, Any]]) -> str:
+    ws = str(rec.get("workspace") or "").strip()
+    if ws:
+        return ws
+    cid = str(rec.get("conversation_id") or "").strip()
+    cwd = str(rec.get("cwd") or (session_meta.get(cid) or {}).get("cwd") or "").strip()
+    if cwd:
+        name = Path(cwd).name.strip()
+        if name:
+            return name
+    return str(rec.get("project") or "").strip()
+
+
+def _purge_record_reports(store_dir: Path, rec: Dict[str, Any]) -> int:
+    """Supprime les rapports `reports/<slug>.{json,md,html}` d'un record sous confinement strict."""
+    raw_slug = str(rec.get("detail_slug") or "").strip()
+    if raw_slug:
+        if not _SAFE_SLUG_RE.match(raw_slug) or ".." in raw_slug:
+            return 0
+        slug = raw_slug
+    else:
+        raw_lbl = str(rec.get("label") or "").strip()
+        cid_prefix = re.sub(r"[^A-Za-z0-9._-]+", "", str(rec.get("conversation_id") or ""))[:8]
+        fallback = f"session-{cid_prefix}" if cid_prefix else ""
+        slug = slugify_label(raw_lbl, fallback) if (raw_lbl or fallback) else ""
+    if not slug or not _SAFE_SLUG_RE.match(slug) or ".." in slug:
+        return 0
+    reports_dir = store_dir / "reports"
+    if not reports_dir.is_dir() or _path_safety.is_symlink_or_junction(reports_dir):
+        return 0
+    removed = 0
+    for ext in (".json", ".md", ".html"):
+        fpath = reports_dir / f"{slug}{ext}"
+        if (
+            _path_safety.is_within_root(reports_dir, fpath)
+            and not _path_safety.is_symlink_or_junction(fpath)
+            and fpath.is_file()
+        ):
+            fpath.unlink()
+            removed += 1
+    return removed
+
+
 def apply_purge(
     scope: str,
     *,
@@ -218,13 +266,19 @@ def apply_purge(
     brain_dir: Optional[Path] = None,
     now_epoch: Optional[float] = None,
     history_path: Optional[Path] = None,
+    workspace: str = "",
 ) -> Dict[str, Any]:
-    """Purge atomiquement les données ciblées (`history`, `pending`, `ignored`, `all`) avec watermark anti-résurrection."""
+    """Purge atomiquement les données ciblées (`history`, `pending`, `ignored`, `workspace`, `all`)."""
     if not isinstance(scope, str):
         raise ValueError(f"Portée de purge invalide : {scope!r} (attendu: {', '.join(PURGE_SCOPES)}).")
     clean_scope = scope.strip().lower()
     if clean_scope not in PURGE_SCOPES:
         raise ValueError(f"Portée de purge invalide : {scope!r} (attendu: {', '.join(PURGE_SCOPES)}).")
+    if workspace is not None and not isinstance(workspace, str):
+        raise ValueError(f"Workspace invalide : {workspace!r}")
+    ws_clean = (workspace or "").strip()
+    if clean_scope == "workspace" and not ws_clean:
+        raise ValueError("Paramètre workspace requis pour scope='workspace'.")
 
     if now_epoch is None:
         eff_now = time.time()
@@ -262,6 +316,48 @@ def apply_purge(
             counts["ignored"] = clear_ignored_sessions(store_dir=s_dir)
             counts["session_meta"] = clear_session_meta(store_dir=s_dir)
             state = save_purge_state(store_dir=s_dir, cleared_before_epoch=eff_now, suppressed_cids={})
+    elif clean_scope == "workspace":
+        ws_cf = ws_clean.casefold()
+        with history_lock(h_path):
+            records = load_history(h_path)
+            session_meta = load_session_meta(s_dir)
+            removed_recs: List[Dict[str, Any]] = []
+            remaining: List[Dict[str, Any]] = []
+            for r in records:
+                if isinstance(r, dict) and _resolve_record_workspace(r, session_meta).strip().casefold() == ws_cf:
+                    removed_recs.append(r)
+                else:
+                    remaining.append(r)
+            counts["history_records"] = len(removed_recs)
+            if removed_recs:
+                for rec in removed_recs:
+                    counts["reports"] += _purge_record_reports(s_dir, rec)
+                save_history(h_path, remaining)
+                regenerate_views(s_dir, remaining)
+                seen_sig_slugs = set()
+                for rec in removed_recs:
+                    proj = str(rec.get("project") or "").strip()
+                    sig_slug = _normalize_signal_slug(proj)
+                    if sig_slug not in seen_sig_slugs:
+                        seen_sig_slugs.add(sig_slug)
+                        if _refresh_or_remove_project_signal(s_dir, remaining, proj) == "removed":
+                            counts["signals"] += 1
+                removed_cids = {
+                    str(r.get("conversation_id") or "").strip()
+                    for r in removed_recs
+                    if str(r.get("conversation_id") or "").strip()
+                }
+                remaining_cids = {
+                    str(r.get("conversation_id") or "").strip()
+                    for r in remaining
+                    if isinstance(r, dict) and str(r.get("conversation_id") or "").strip()
+                }
+                for cid in sorted(removed_cids - remaining_cids):
+                    if pop_active_capture(cid, store_dir=s_dir) is not None:
+                        counts["active_captures"] += 1
+                    if remove_session_meta(cid, store_dir=s_dir):
+                        counts["session_meta"] += 1
+        state = load_purge_state(s_dir)
     elif clean_scope == "pending":
         counts["active_captures"] = prune_active_captures(
             lambda cid, _entry: _is_active_capture_running(b_dir, cid),
@@ -275,7 +371,7 @@ def apply_purge(
         state = record_suppressed_cids(ignored_cids, epoch=eff_now, store_dir=s_dir) if ignored_cids else load_purge_state(s_dir)
         counts["ignored"] = clear_ignored_sessions(store_dir=s_dir)
 
-    return {
+    result: Dict[str, Any] = {
         "scope": clean_scope,
         "cleared_before": state.get("cleared_before"),
         "cleared_before_epoch": state.get("cleared_before_epoch"),
@@ -283,3 +379,6 @@ def apply_purge(
         "counts": counts,
         "purge_state": state,
     }
+    if clean_scope == "workspace":
+        result["workspace"] = ws_clean
+    return result

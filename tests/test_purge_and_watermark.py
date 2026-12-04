@@ -131,7 +131,7 @@ class TestPurgeAndWatermark(unittest.TestCase):
             self.assertFalse(clear_suppressed_cid("new-0000", store_dir=store))
 
     def test_apply_purge_invalid_scope_and_epoch_fail_closed(self) -> None:
-        self.assertEqual(PURGE_SCOPES, ("history", "pending", "ignored", "all"))
+        self.assertEqual(PURGE_SCOPES, ("history", "pending", "ignored", "workspace", "all"))
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "metrics"
             brain = Path(tmp) / "brain"
@@ -393,6 +393,133 @@ class TestPurgeAndWatermark(unittest.TestCase):
                 catalog_path=CATALOG_PATH, label="rec-c", project="ProjC",
             )
             self.assertNotIn(cid_c, load_purge_state(store)["suppressed_cids"])
+
+    def test_apply_purge_workspace_targeted_reports_signals_and_zero_ignored(self) -> None:
+        from metrics import save_history
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            grav_home = root / "gravity_home"
+            store = grav_home / "metrics"
+            hist = store / "data" / "history.jsonl"
+            brain = root / "brain"
+            reports_dir = store / "reports"
+
+            for bad_ws in ("", "   ", None):
+                with self.assertRaises(ValueError):
+                    apply_purge("workspace", store_dir=store, brain_dir=brain, workspace=bad_ws)  # type: ignore[arg-type]
+
+            cid_a = "1111aaaa-1111-4111-8111-111111111111"
+            cid_multi = "2222bbbb-2222-4222-8222-222222222222"
+            cid_proj = "3333cccc-3333-4333-8333-333333333333"
+            cid_beta = "4444dddd-4444-4444-8444-444444444444"
+
+            for cid, ts in ((cid_a, "2026-12-01T10:00:00Z"), (cid_proj, "2026-12-01T10:05:00Z"), (cid_beta, "2026-12-01T10:10:00Z")):
+                _write_transcript(brain / cid, ts=ts, mtime_epoch=T_DEC01)
+
+            old_gh = os.environ.get("GRAVITY_HOME")
+            os.environ["GRAVITY_HOME"] = str(grav_home)
+            try:
+                rec_a, _, _ = archive_conversation(
+                    cid_a, store_dir=store, history_path=hist, brain_dir=brain,
+                    catalog_path=CATALOG_PATH, label="alpha-run", project="RepoAlpha",
+                )
+                rec_proj, _, _ = archive_conversation(
+                    cid_proj, store_dir=store, history_path=hist, brain_dir=brain,
+                    catalog_path=CATALOG_PATH, label="proj-only-run", project="ws-alpha",
+                )
+                rec_beta, _, _ = archive_conversation(
+                    cid_beta, store_dir=store, history_path=hist, brain_dir=brain,
+                    catalog_path=CATALOG_PATH, label="beta-run", project="RepoShared",
+                )
+
+                # Ajout d'un CID multi-sessions (WS-Alpha + WS-Beta) + symlink report protégé
+                recs = load_history(hist)
+                recs.extend([
+                    {
+                        "conversation_id": cid_multi, "status": "archived", "label": "multi-alpha",
+                        "detail_slug": "multi-alpha", "workspace": "WS-Alpha", "project": "RepoShared",
+                        "input_tokens": 100, "output_tokens": 50, "cost_usd": 0.1,
+                    },
+                    {
+                        "conversation_id": cid_multi, "status": "archived", "label": "multi-beta",
+                        "detail_slug": "multi-beta", "workspace": "WS-Beta", "project": "RepoShared",
+                        "input_tokens": 100, "output_tokens": 50, "cost_usd": 0.1,
+                    },
+                ])
+                save_history(hist, recs)
+
+                # Rapports supplémentaires + symlink hors racine qui ne doit pas être suivi
+                (reports_dir / f"{rec_a['detail_slug']}.html").write_text("<html>a</html>\n", encoding="utf-8")
+                (reports_dir / "multi-alpha.json").write_text('{"ok": true}\n', encoding="utf-8")
+                (reports_dir / "multi-alpha.md").write_text("# multi-alpha\n", encoding="utf-8")
+                (reports_dir / "multi-beta.json").write_text('{"ok": true}\n', encoding="utf-8")
+                outside_secret = root / "outside_report.json"
+                outside_secret.write_text('{"keep": true}\n', encoding="utf-8")
+                sym_slug = "sym-alpha"
+                recs_with_sym = load_history(hist)
+                recs_with_sym.append({
+                    "conversation_id": "5555eeee-5555-4555-8555-555555555555", "status": "archived",
+                    "label": sym_slug, "detail_slug": sym_slug, "workspace": "WS-Alpha", "project": "RepoAlpha",
+                })
+                save_history(hist, recs_with_sym)
+                has_sym = False
+                try:
+                    (reports_dir / f"{sym_slug}.json").symlink_to(outside_secret)
+                    has_sym = True
+                except OSError:
+                    has_sym = False
+
+                record_session_meta(cid_a, cwd=str(root / "WS-Alpha"), project="RepoAlpha", store_dir=store)
+                record_session_meta(cid_multi, cwd=str(root / "WS-Beta"), project="RepoShared", store_dir=store)
+                record_session_meta(cid_beta, cwd=str(root / "WS-Beta"), project="RepoShared", store_dir=store)
+                start_active_capture(cid_a, start_step=0, label="cap-a", store_dir=store)
+                start_active_capture(cid_multi, start_step=0, label="cap-m", store_dir=store)
+                start_active_capture(cid_beta, start_step=0, label="cap-b", store_dir=store)
+
+                self.assertFalse((store / "ignored.json").exists())
+
+                res = apply_purge("workspace", store_dir=store, brain_dir=brain, workspace="  ws-alpha  ")
+                self.assertEqual(res["scope"], "workspace")
+                self.assertEqual(res["workspace"], "ws-alpha")
+                self.assertEqual(res["counts"]["history_records"], 4)
+                self.assertGreaterEqual(res["counts"]["reports"], 7)
+                self.assertEqual(res["counts"]["signals"], 2)
+                self.assertEqual(res["counts"]["active_captures"], 1)
+                self.assertEqual(res["counts"]["session_meta"], 1)
+                self.assertEqual(res["counts"]["ignored"], 0)
+
+                # Historique restant : uniquement WS-Beta
+                rem = load_history(hist)
+                self.assertEqual([r["label"] for r in rem], ["beta-run", "multi-beta"])
+
+                # Rapports purgés vs conservés, et cible symlink intacte
+                for slug in (rec_a["detail_slug"], rec_proj["detail_slug"], "multi-alpha"):
+                    for ext in (".json", ".md", ".html"):
+                        self.assertFalse((reports_dir / f"{slug}{ext}").exists())
+                self.assertTrue((reports_dir / f"{rec_beta['detail_slug']}.json").is_file())
+                self.assertTrue((reports_dir / "multi-beta.json").is_file())
+                if has_sym:
+                    self.assertTrue(outside_secret.is_file())
+
+                # Signaux : RepoAlpha & ws-alpha supprimés, RepoShared conservé/rafraîchi
+                self.assertIsNone(_signal_bus.read_signal("session-metrics", "repoalpha", gravity_home=grav_home))
+                self.assertIsNone(_signal_bus.read_signal("session-metrics", "ws-alpha", gravity_home=grav_home))
+                self.assertIsNotNone(_signal_bus.read_signal("session-metrics", "reposhared", gravity_home=grav_home))
+
+                # active_captures & session_meta : cid_a purgé, cid_multi & cid_beta conservés
+                self.assertEqual(set(load_active_captures(store)), {cid_multi, cid_beta})
+                self.assertEqual(set(load_session_meta(store)), {cid_multi, cid_beta})
+
+                # 0 écriture dans ignored.json et 0 suppressed_cids bloquant
+                self.assertFalse((store / "ignored.json").exists())
+                self.assertFalse((store / "purge_state.json").exists())
+                self.assertEqual(load_purge_state(store)["suppressed_cids"], {})
+            finally:
+                if old_gh is None:
+                    os.environ.pop("GRAVITY_HOME", None)
+                else:
+                    os.environ["GRAVITY_HOME"] = old_gh
 
 
 if __name__ == "__main__":
