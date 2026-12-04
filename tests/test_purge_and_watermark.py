@@ -521,6 +521,64 @@ class TestPurgeAndWatermark(unittest.TestCase):
                 else:
                     os.environ["GRAVITY_HOME"] = old_gh
 
+    def test_cli_purge_scope_workspace(self) -> None:
+        import subprocess
+        import sys
+        from metrics.history import save_history
+
+        cli_script = PLUGIN_ROOT / "scripts" / "cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "store"
+            brain = root / "brain"
+            hist = store / "data" / "history.jsonl"
+            cid_ws1 = "6666aaaa-6666-4666-8666-666666666661"
+            cid_ws2 = "6666bbbb-6666-4666-8666-666666666662"
+            _write_transcript(brain / cid_ws1, prompt="/gravity task 1")
+            _write_transcript(brain / cid_ws2, prompt="/gravity task 2")
+            save_history(
+                hist,
+                [
+                    {"conversation_id": cid_ws1, "status": "archived", "label": "ws1-rec", "detail_slug": "ws1-rec", "project": "WS-One"},
+                    {"conversation_id": cid_ws2, "status": "archived", "label": "ws2-rec", "detail_slug": "ws2-rec", "project": "WS-Two"},
+                ],
+            )
+            missing_ws = subprocess.run(
+                [sys.executable, "-B", str(cli_script), "purge", "--scope", "workspace", "--confirm", "--store", str(store), "--brain-dir", str(brain), "--json"],
+                text=True, encoding="utf-8", capture_output=True, timeout=15, check=False,
+            )
+            self.assertNotEqual(missing_ws.returncode, 0)
+            self.assertFalse(json.loads(missing_ws.stdout)["ok"])
+
+            # Fail-closed guard: --workspace passed with scope != 'workspace' (default 'all') MUST fail without purging
+            mismatch_ws = subprocess.run(
+                [sys.executable, "-B", str(cli_script), "purge", "--workspace", "WS-One", "--confirm", "--store", str(store), "--brain-dir", str(brain), "--json"],
+                text=True, encoding="utf-8", capture_output=True, timeout=15, check=False,
+            )
+            self.assertNotEqual(mismatch_ws.returncode, 0)
+            self.assertFalse(json.loads(mismatch_ws.stdout)["ok"])
+            self.assertEqual([r["label"] for r in load_history(hist)], ["ws1-rec", "ws2-rec"])
+
+            scripts_dir = str(PLUGIN_ROOT / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import dashboard_provider as dp  # noqa: E402
+            dp_mismatch = dp.run_action("purge", {"scope": "all", "workspace": "WS-One", "confirm": True}, m_home=store, brain_dir=brain)
+            self.assertFalse(dp_mismatch["ok"])
+            self.assertEqual([r["label"] for r in load_history(hist)], ["ws1-rec", "ws2-rec"])
+
+            ok_ws = subprocess.run(
+                [sys.executable, "-B", str(cli_script), "purge", "--scope", "workspace", "--workspace", "WS-One", "--confirm", "--store", str(store), "--brain-dir", str(brain), "--json"],
+                text=True, encoding="utf-8", capture_output=True, timeout=15, check=False,
+            )
+            self.assertEqual(ok_ws.returncode, 0, ok_ws.stderr)
+            res = json.loads(ok_ws.stdout)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["scope"], "workspace")
+            self.assertEqual(res["workspace"], "WS-One")
+            self.assertEqual(res["counts"]["history_records"], 1)
+            self.assertEqual([r["label"] for r in load_history(hist)], ["ws2-rec"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 _hook_rt = importlib.import_module("_shared.hook_runtime")
+_path_safety = importlib.import_module("_shared.path_safety")
 _tr_reader = importlib.import_module("_shared.transcript_reader")
 
 _ERROR_STOP_REASONS = ("error", "fail", "abort", "cancel", "interrupt")
@@ -123,41 +124,6 @@ def _window_error_or_validation_state(
     return True, (tool_calls >= 1 or llm_calls >= 2)
 
 
-def _preserve_active_capture(
-    store_dir: Path,
-    cid: str,
-    active_cap: Dict[str, Any],
-    *,
-    label: str = "",
-    project: str = "",
-    session_mode: Optional[str] = None,
-) -> None:
-    """Conserve l'entrée `active_captures.json` active après upsert silencieux."""
-    from metrics.lifecycle import (
-        _atomic_write_json,
-        _now_iso_utc,
-        _read_json_dict,
-        normalize_session_mode,
-        state_file_lock,
-    )
-
-    cap_path = store_dir / "active_captures.json"
-    restored = dict(active_cap)
-    if label and not str(restored.get("label") or "").strip():
-        restored["label"] = label
-    if project and not str(restored.get("project") or "").strip():
-        restored["project"] = project
-    if session_mode:
-        restored["session_mode"] = normalize_session_mode(session_mode)
-    restored["updated_at"] = _now_iso_utc()
-    with state_file_lock(cap_path):
-        raw = _read_json_dict(cap_path)
-        captures = raw.get("captures") if isinstance(raw.get("captures"), dict) else {}
-        if not isinstance(captures.get(cid), dict):
-            captures[cid] = restored
-            _atomic_write_json(cap_path, {"schema_version": 1, "captures": captures})
-
-
 def _maybe_auto_record(payload: Dict[str, Any]) -> None:
     fully_idle = _hook_rt.first_not_none(payload.get("fullyIdle"), payload.get("fully_idle"))
     if fully_idle is not True or _payload_has_error(payload):
@@ -181,7 +147,7 @@ def _maybe_auto_record(payload: Dict[str, Any]) -> None:
 
     brain_dir = _hook_rt.resolve_brain_dir(payload) or default_brain_dir()
     tpath = _resolve_transcript_path(payload, brain_dir, cid)
-    if tpath is None or not tpath.is_file():
+    if tpath is None or _path_safety.is_symlink_or_junction(tpath) or not tpath.is_file():
         return
 
     eff_full = active_cap.get("full_conversation") is True
@@ -211,7 +177,7 @@ def _maybe_auto_record(payload: Dict[str, Any]) -> None:
     if not (clean_ok and has_min_activity):
         return
 
-    saved_rec, _, _ = archive_conversation(
+    archive_conversation(
         cid,
         store_dir=store_dir,
         history_path=history_path,
@@ -221,14 +187,7 @@ def _maybe_auto_record(payload: Dict[str, Any]) -> None:
         full_conversation=eff_full,
         from_step=from_step,
         update_sealed=True,
-    )
-    _preserve_active_capture(
-        store_dir,
-        cid,
-        active_cap,
-        label=str(saved_rec.get("label") or "").strip(),
-        project=str(saved_rec.get("project") or "").strip(),
-        session_mode=str(saved_rec.get("session_mode") or "").strip() or None,
+        keep_active=True,
     )
 
 

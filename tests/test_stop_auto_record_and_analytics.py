@@ -527,6 +527,70 @@ class TestStopAutoRecordAndAnalytics(unittest.TestCase):
             self.assertEqual(load_ignored_sessions(store), {})
             self.assertNotIn(cid_cont, load_ignored_sessions(store))
 
+    def test_stop_keep_active_atomic_milestones_and_symlink_tpath_guard(self) -> None:
+        from unittest import mock
+        import metrics.store as metrics_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "store"
+            brain = root / "brain"
+            hist_path = store / "data" / "history.jsonl"
+
+            # 1) keep_active=True : cid stays in active_captures without pop_active_capture, milestones NOT forced to Clôture/done
+            cid_keep = "st070001-1111-4111-8111-111111111111"
+            _write_transcript(
+                brain / cid_keep,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T10:00:00Z", "content": "/gravity-architect spec live"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-04T10:00:05Z", "model": "gemini-4-neon", "input_tokens": 1_000, "output_tokens": 100, "tool_calls": [{"name": "edit_file", "arguments": {"Path": "plugin/x.py"}}]},
+                ],
+            )
+            start_active_capture(cid_keep, start_step=0, label="keep-run", project="ProjKeep", store_dir=store)
+            with mock.patch.object(metrics_store, "pop_active_capture", side_effect=AssertionError("pop_active_capture interdit si keep_active=True")):
+                saved_rec, _, metrics = archive_conversation(
+                    cid_keep,
+                    store_dir=store,
+                    history_path=hist_path,
+                    brain_dir=brain,
+                    catalog_path=CATALOG_PATH,
+                    update_sealed=True,
+                    keep_active=True,
+                )
+            self.assertIn(cid_keep, load_active_captures(store))
+            self.assertNotEqual(saved_rec.get("current_phase"), "Clôture / Enregistrée")
+            self.assertNotEqual(metrics["milestones"]["current_phase"], "Clôture / Enregistrée")
+            self.assertTrue(any(ph.get("status") != "done" for ph in saved_rec["milestones"]["phases"]))
+
+            # 2) Stop hook with symlinked transcript.jsonl -> must refuse without reading/recording
+            cid_sym = "st070002-1111-4111-8111-111111111111"
+            outside_tx = root / "outside_transcript.jsonl"
+            outside_tx.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T10:05:00Z", "content": "/gravity secret"}),
+                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-04T10:05:05Z", "model": "gemini-4-neon", "input_tokens": 500, "output_tokens": 50, "tool_calls": [{"name": "edit_file"}]}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            sym_logs = brain / cid_sym / ".system_generated" / "logs"
+            sym_logs.mkdir(parents=True, exist_ok=True)
+            sym_tpath = sym_logs / "transcript.jsonl"
+            has_sym = False
+            try:
+                sym_tpath.symlink_to(outside_tx)
+                has_sym = True
+            except OSError:
+                has_sym = False
+            if has_sym:
+                start_active_capture(cid_sym, start_step=0, label="sym-run", project="ProjKeep", store_dir=store)
+                proc_sym = _run_stop_hook(
+                    json.dumps({"fullyIdle": True, "conversationId": cid_sym, "transcriptPath": str(sym_tpath)}),
+                    store,
+                    brain,
+                )
+                self.assertEqual(proc_sym.returncode, 0)
+                self.assertEqual([r["conversation_id"] for r in load_history(hist_path)], [cid_keep])
+
 
 if __name__ == "__main__":
     unittest.main()

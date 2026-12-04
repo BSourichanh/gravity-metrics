@@ -278,6 +278,7 @@ def _cmd_add(args: argparse.Namespace) -> int:
     use_gravity_win = bool(args.gravity_window and not args.full)
     caller_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
     self_archiving = bool(getattr(args, "self_archiving", False)) or bool(caller_cid and caller_cid == cid)
+    session_mode = "continuous" if getattr(args, "continuous", False) else None
 
     try:
         metrics = collect_run_metrics(
@@ -292,6 +293,7 @@ def _cmd_add(args: argparse.Namespace) -> int:
             gravity_profile=gravity_profile,
             store_dir=store_dir,
             self_archiving=self_archiving,
+            session_mode=session_mode,
         )
         saved_rec, _ = record_session_metrics(
             metrics,
@@ -303,7 +305,7 @@ def _cmd_add(args: argparse.Namespace) -> int:
             force=bool(args.force),
             update_sealed=bool(args.update_sealed),
             self_archiving=self_archiving,
-            session_mode="continuous" if getattr(args, "continuous", False) else None,
+            session_mode=session_mode,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         return _emit_error(args, str(exc))
@@ -579,6 +581,9 @@ def _cmd_unignore(args: argparse.Namespace) -> int:
 def _cmd_purge(args: argparse.Namespace) -> int:
     if not getattr(args, "confirm", False):
         return _emit_error(args, "Confirmation requise : passez --confirm ou --yes pour exécuter la purge.")
+    ws_clean = str(getattr(args, "workspace", "") or "").strip()
+    if ws_clean and str(args.scope or "").strip().lower() != "workspace":
+        return _emit_error(args, f"--workspace requiert --scope workspace (reçu --scope {args.scope!r}).")
     store_dir, history_path = resolve_store_paths(args.history, args.store)
     brain_dir = args.brain_dir.expanduser()
     try:
@@ -587,6 +592,7 @@ def _cmd_purge(args: argparse.Namespace) -> int:
             store_dir=store_dir,
             brain_dir=brain_dir,
             history_path=history_path,
+            workspace=ws_clean,
         )
     except ValueError as exc:
         return _emit_error(args, str(exc))
@@ -746,7 +752,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_unign.set_defaults(func=_cmd_unignore)
 
     p_purge = sub.add_parser("purge", parents=[json_parent], help="Purge atomiquement les données métriques ciblées avec watermark anti-résurrection.")
-    p_purge.add_argument("--scope", choices=("all", "history", "pending", "ignored"), default="all", help="Portée de purge : all (défaut), history, pending ou ignored.")
+    p_purge.add_argument("--scope", choices=PURGE_SCOPES, default="all", help="Portée de purge : history, pending, ignored, workspace ou all (défaut).")
+    p_purge.add_argument("--workspace", default="", help="Nom du workspace ciblé (requis avec --scope workspace).")
     p_purge.add_argument("--confirm", "--yes", "-y", dest="confirm", action="store_true", help="Confirme explicitement la purge (requis).")
     p_purge.add_argument("--brain-dir", type=Path, default=default_brain_dir(), help="Répertoire des conversations.")
     p_purge.add_argument("--store", type=Path, default=None, help="Dossier centralisé.")

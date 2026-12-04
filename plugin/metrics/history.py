@@ -18,6 +18,7 @@ _file_lock = importlib.import_module("_shared.file_lock")
 _token_eff = importlib.import_module("_shared.token_efficiency")
 
 from .collector import _fmt_iso_utc, slugify_label
+from .diaulos_metrics import normalize_diaulos_block
 from .pricing import SCHEMA_VERSION, extract_record_tokens, safe_int
 
 
@@ -251,6 +252,10 @@ def to_session_record(
     if ms_compact is not None:
         rec_out["current_phase"] = ms_compact["current_phase"]
         rec_out["milestones"] = ms_compact
+    rec_out["diaulos"] = normalize_diaulos_block(
+        metrics.get("diaulos"),
+        fallback_user_inputs=s.get("total_user_inputs"),
+    )
     return rec_out
 
 

@@ -1421,6 +1421,108 @@ class TestDashboardProviderSpi1(unittest.TestCase):
             self.assertFalse((reports_dir / "ws2-keep.json").exists())
             self.assertFalse((m_home / "ignored.json").exists())
 
+    def test_include_pending_false_skips_list_pending_and_exposes_cache_hit_rate(self) -> None:
+        from unittest import mock
+        from metrics import save_history
+        from metrics.provider_cache import clear_history_cache
+
+        scripts_dir = str(PLUGIN_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import dashboard_provider as dp  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            g_home = root / "g_home"
+            m_home = g_home / "metrics"
+            brain = root / "brain"
+            hist_path = m_home / "data" / "history.jsonl"
+
+            cid_rec = "bbbb1001-1111-2222-3333-000000000001"
+            cid_act = "bbbb1002-1111-2222-3333-000000000002"
+            cid_pend = "bbbb1003-1111-2222-3333-000000000003"
+            cid_ign = "bbbb1004-1111-2222-3333-000000000004"
+            _write_transcript(
+                brain / cid_act,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T09:00:00Z", "content": "/gravity build"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-04T09:00:10Z", "model": "gemini-4-neon", "input_tokens": 1_000, "output_tokens": 100, "tool_calls": [{"name": "edit_file"}]},
+                ],
+            )
+            _write_transcript(
+                brain / cid_pend,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T09:10:00Z", "content": "/gravity pending-only"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-04T09:10:10Z", "model": "gemini-4-neon", "input_tokens": 1_000, "output_tokens": 100, "tool_calls": [{"name": "edit_file"}]},
+                ],
+            )
+            _write_transcript(
+                brain / cid_ign,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T09:20:00Z", "content": "/gravity ignored-only"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-04T09:20:10Z", "model": "gemini-4-neon", "input_tokens": 1_000, "output_tokens": 100, "tool_calls": [{"name": "edit_file"}]},
+                ],
+            )
+            save_history(
+                hist_path,
+                [
+                    {
+                        "conversation_id": cid_rec, "status": "archived", "label": "rec-cache",
+                        "detail_slug": "rec-cache", "project": "ProjCache", "cache_hit_rate_pct": 75.5,
+                        "input_tokens": 1_000, "cache_read_tokens": 3_000, "output_tokens": 200,
+                        "total_tokens": 4_200, "cost_usd": 0.25, "ended_at": "2026-12-04T08:00:00Z",
+                    },
+                ],
+            )
+            start_active_capture(cid_act, start_step=0, label="active-run", project="ProjCache", store_dir=m_home)
+            ignore_session(cid_ign, reason="noise", store_dir=m_home)
+            clear_history_cache()
+
+            with mock.patch.object(dp, "list_pending_sessions", side_effect=AssertionError("list_pending_sessions ne doit pas être appelé")) as m_pend, \
+                 mock.patch.object(dp, "_brain_stat_tokens", wraps=dp._brain_stat_tokens) as m_stat:
+                v_fast = dp.get_metrics_view(m_home=m_home, brain_dir=brain, include_pending=False)
+                m_pend.assert_not_called()
+                self.assertEqual(m_stat.call_args.kwargs.get("only_cids"), [cid_act])
+
+            self.assertEqual(v_fast["pending_sessions"], [])
+            self.assertEqual(v_fast["ignored_sessions"], [])
+            self.assertEqual([s["conversation_id"] for s in v_fast["active_sessions"]], [cid_act])
+            self.assertEqual([r["label"] for r in v_fast["records"]], ["rec-cache"])
+            self.assertEqual(len(v_fast["by_project"]), 1)
+            self.assertEqual(v_fast["by_project"][0]["cache_hit_rate_pct"], 75.5)
+            self.assertEqual(v_fast["by_project"][0]["avg_cache_hit_rate_pct"], 75.5)
+
+            v_full = dp.get_metrics_view(m_home=m_home, brain_dir=brain)
+            self.assertNotEqual(v_fast["signature"], v_full["signature"])
+            self.assertEqual({p["conversation_id"] for p in v_full["pending_sessions"]}, {cid_act, cid_pend})
+            self.assertEqual([i["conversation_id"] for i in v_full["ignored_sessions"]], [cid_ign])
+
+            ctx = {"metrics_home": str(m_home), "brain_dir": str(brain)}
+            env_clean = {"GRAVITY_HOME": str(g_home), "GRAVITY_METRICS_HOME": str(m_home)}
+            cli_fast = _invoke(
+                ["--view", "metrics", "--json", "--payload", json.dumps({"params": {"include_pending": False}, "context": ctx})],
+                env_extra=env_clean,
+            )
+            self.assertEqual(cli_fast["pending_sessions"], [])
+            self.assertEqual(cli_fast["ignored_sessions"], [])
+            self.assertEqual([s["conversation_id"] for s in cli_fast["active_sessions"]], [cid_act])
+            self.assertEqual(cli_fast["by_project"][0]["cache_hit_rate_pct"], 75.5)
+            self.assertEqual(cli_fast["signature"], v_fast["signature"])
+
+            cli_str_false = _invoke(
+                ["--view", "metrics", "--json", "--payload", json.dumps({"params": {"include_pending": "false"}, "context": ctx})],
+                env_extra=env_clean,
+            )
+            self.assertEqual(cli_str_false["pending_sessions"], [])
+            self.assertEqual(cli_str_false["signature"], v_fast["signature"])
+
+            cli_none = _invoke(
+                ["--view", "metrics", "--json", "--payload", json.dumps({"params": {"include_pending": None}, "context": ctx})],
+                env_extra=env_clean,
+            )
+            self.assertEqual({p["conversation_id"] for p in cli_none["pending_sessions"]}, {cid_act, cid_pend})
+            self.assertEqual(cli_none["signature"], v_full["signature"])
+
 
 if __name__ == "__main__":
     unittest.main()

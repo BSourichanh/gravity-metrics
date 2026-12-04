@@ -49,6 +49,19 @@ def _clamp_limit(limit: Any) -> int:
         return DEFAULT_LIMIT
 
 
+def _coerce_bool_param(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        if (s := val.strip().lower()) in ("false", "0", "no", "off"):
+            return False
+        if s in ("true", "1", "yes", "on"):
+            return True
+    return bool(val)
+
+
 def _stat_token(path: Optional[Path]) -> str:
     try:
         st = Path(path).stat() if path is not None else None
@@ -152,7 +165,10 @@ def _aggregate_by_project(records: Sequence[Dict[str, Any]]) -> List[Dict[str, A
         if _resolve_ws_kind(rec, canon_p, allow_single_map=True) == "atelier":
             b["workspace_kind"] = "atelier"
         tot_26, tot_27 = tot_26 + c26, tot_27 + c27
-    out = [{"project": b["project"], "sessions": b["sessions"], "cost_usd": round(b["cost_usd"], 6), "cost_2027_usd": round(b["cost_2027_usd"], 6), "share_pct": round((b["cost_usd"] / tot_26) * 100.0, 2) if tot_26 > 0 else 0.0, "share_2027_pct": round((b["cost_2027_usd"] / tot_27) * 100.0, 2) if tot_27 > 0 else 0.0, "avg_cache_hit_rate_pct": round(b["cache_sum"] / b["sessions"], 2) if b["sessions"] else 0.0, "llm_calls": b["llm_calls"], "agents": b["agents"], "wall_clock_s": round(b["wall_clock_s"], 2), "active_s": round(b["active_s"], 2), "bridge_sessions": 0, "total_tokens": b["total_tokens"], "useful_tokens": b["useful_tokens"], "workspace_kind": b["workspace_kind"]} for b in buckets.values()]
+    out = []
+    for b in buckets.values():
+        avg_c = round(b["cache_sum"] / b["sessions"], 2) if b["sessions"] else 0.0
+        out.append({"project": b["project"], "sessions": b["sessions"], "cost_usd": round(b["cost_usd"], 6), "cost_2027_usd": round(b["cost_2027_usd"], 6), "share_pct": round((b["cost_usd"] / tot_26) * 100.0, 2) if tot_26 > 0 else 0.0, "share_2027_pct": round((b["cost_2027_usd"] / tot_27) * 100.0, 2) if tot_27 > 0 else 0.0, "cache_hit_rate_pct": avg_c, "avg_cache_hit_rate_pct": avg_c, "llm_calls": b["llm_calls"], "agents": b["agents"], "wall_clock_s": round(b["wall_clock_s"], 2), "active_s": round(b["active_s"], 2), "bridge_sessions": 0, "total_tokens": b["total_tokens"], "useful_tokens": b["useful_tokens"], "workspace_kind": b["workspace_kind"]})
     out.sort(key=lambda item: (-item["cost_usd"], -item["sessions"], item["project"].casefold()))
     return out
 
@@ -345,9 +361,15 @@ def _audit_stat_tokens(audits_dirs: Optional[List[Path]], ws_dirs: List[Path]) -
     return tokens
 
 
-def _brain_stat_tokens(brain_dir: Optional[Path]) -> List[str]:
+def _brain_stat_tokens(brain_dir: Optional[Path], *, only_cids: Optional[Sequence[str]] = None) -> List[str]:
     if brain_dir is None or not brain_dir.is_dir() or _path_safety.is_symlink_or_junction(brain_dir):
         return []
+    if only_cids is not None:
+        return [
+            f"{c}:{_stat_token(brain_dir / c / '.system_generated' / 'logs' / 'transcript.jsonl')}"
+            for c in sorted({str(x).strip() for x in only_cids if str(x).strip()})
+            if "/" not in c and "\\" not in c and ".." not in c and not _path_safety.is_symlink_or_junction(brain_dir / c)
+        ]
     try:
         return [f"{e.name}:{_stat_token(Path(e.path) / '.system_generated' / 'logs' / 'transcript.jsonl')}" for e in sorted(os.scandir(brain_dir), key=lambda d: d.name) if e.is_dir(follow_symlinks=False)]
     except OSError:
@@ -443,26 +465,31 @@ def _build_workspace_catalog(
 
 def get_metrics_view(
     *, project: str = "", workspace: str = "", repo: str = "", limit: int = DEFAULT_LIMIT, q: str = "", since_signature: str = "",
-    m_home: Path, audits_dirs: Optional[List[Path]] = None, brain_dir: Optional[Path] = None,
+    m_home: Path, audits_dirs: Optional[List[Path]] = None, brain_dir: Optional[Path] = None, include_pending: bool = True,
 ) -> Dict[str, Any]:
     eff_limit, project_clean, ws_clean, repo_clean, q_clean = _clamp_limit(limit), project.strip(), workspace.strip(), repo.strip(), q.strip()
+    eff_include_pending = _coerce_bool_param(include_pending, True)
     eff_brain = Path(brain_dir).expanduser().resolve() if brain_dir is not None else None
     history_path, md_path, purge_path = m_home / "data" / "history.jsonl", m_home / "METRICS.md", m_home / PURGE_STATE_FILENAME
     session_meta = load_session_meta(m_home)
     ws_dirs = _workspace_dirs_from_meta(session_meta)
+    active_captures = None if eff_include_pending else load_active_captures(m_home)
+    brain_tokens = _brain_stat_tokens(eff_brain, only_cids=None if eff_include_pending else list(active_captures or ()))
     sig = _short_digest([
         str(m_home), str(eff_brain) if eff_brain is not None else "",
-        project_clean.casefold(), ws_clean.casefold(), repo_clean.casefold(), eff_limit, q_clean.casefold(),
+        project_clean.casefold(), ws_clean.casefold(), repo_clean.casefold(), eff_limit, q_clean.casefold(), int(eff_include_pending),
         _stat_token(history_path), _stat_token(m_home / "active_captures.json"), _stat_token(m_home / "ignored.json"),
         _stat_token(m_home / "session_meta.json"), _stat_token(purge_path), _stat_token(md_path), _stat_token(eff_brain),
-        *_brain_stat_tokens(eff_brain), *_audit_stat_tokens(audits_dirs, ws_dirs),
+        *brain_tokens, *_audit_stat_tokens(audits_dirs, ws_dirs),
     ])
     if since_signature and since_signature == sig:
         return {"changed": False, "unchanged": True, "signature": sig}
 
     warnings: List[str] = []
     all_records = _load_history_ro(history_path, warnings)
-    active_captures, ignored_map, purge_state = load_active_captures(m_home), load_ignored_sessions(m_home), load_purge_state(m_home)
+    if active_captures is None:
+        active_captures = load_active_captures(m_home)
+    purge_state = load_purge_state(m_home)
     audits_bundle = list_audits_bundle(records=all_records, audits_dir=audits_dirs, workspace_dirs=ws_dirs if audits_dirs is None else None, include_cwd=False)
     proj_cf, q_cf = project_clean.casefold(), q_clean.casefold()
     ws_cf = "" if ws_clean.casefold() in ("", "all") else ws_clean.casefold()
@@ -478,7 +505,11 @@ def get_metrics_view(
         return _matches_query(item, q_cf)
 
     filtered = [r for r in all_records if _match_f(r)]
-    pending_raw, ignored_raw = _derive_pending_states_ro(records=all_records, active_captures=active_captures, ignored_map=ignored_map, session_meta=session_meta, brain_dir=eff_brain, m_home=m_home, history_path=history_path)
+    if eff_include_pending:
+        ignored_map = load_ignored_sessions(m_home)
+        pending_raw, ignored_raw = _derive_pending_states_ro(records=all_records, active_captures=active_captures, ignored_map=ignored_map, session_meta=session_meta, brain_dir=eff_brain, m_home=m_home, history_path=history_path)
+    else:
+        pending_raw, ignored_raw = [], []
     active_raw = build_active_sessions(active_captures=active_captures, records=all_records, session_meta=session_meta, brain_dir=eff_brain)
     workspaces, default_workspace, repos_by_workspace = _build_workspace_catalog(
         all_records=all_records, active_raw=active_raw, pending_raw=pending_raw, ignored_raw=ignored_raw,
@@ -628,6 +659,8 @@ def run_action(action: str, params: Dict[str, Any], *, m_home: Path, brain_dir: 
             if scope not in PURGE_SCOPES:
                 raise ValueError(f"Invalid purge scope {params.get('scope')!r} (expected: {', '.join(PURGE_SCOPES)}).")
             ws_param = str(params.get("workspace") or "").strip()
+            if ws_param and scope != "workspace":
+                raise ValueError(f"--workspace requires --scope workspace (got scope={scope!r}).")
             return {"ok": True, "action": clean_act, **apply_purge(scope, store_dir=store_dir, brain_dir=brain_dir, history_path=history_path, workspace=ws_param), "message": f"Purge '{scope}' effectuée."}
         raise ValueError(f"Unsupported action: {action!r}")
     except (FileNotFoundError, KeyError, ValueError, RuntimeError, TimeoutError) as exc:
@@ -748,6 +781,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             limit=args.limit if args.limit is not None else params.get("limit", DEFAULT_LIMIT),
             q=args.q if args.q is not None else str(params.get("q") or ""),
             since_signature=args.since_signature, m_home=m_home, audits_dirs=audits_dirs, brain_dir=brain_dir,
+            include_pending=_coerce_bool_param(params.get("include_pending"), True),
         )
     else:
         out = {"available": False, "error": f"Unknown view: {args.view!r}"}

@@ -37,6 +37,8 @@ from .history import (
     upsert_session,
 )
 from .lifecycle import (
+    _now_iso_utc,
+    _read_json_dict,
     clear_suppressed_cid,
     load_active_captures,
     load_ignored_sessions,
@@ -47,6 +49,7 @@ from .lifecycle import (
     record_session_meta,
     record_suppressed_cid,
     reopen_active_capture,
+    state_file_lock,
     unignore_session,
 )
 from .markdown_report import render_session_detail_markdown
@@ -70,12 +73,37 @@ from .transcript_index import _get_transcript_index
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
+def _resolve_confined_report_path(
+    store_dir: Path,
+    slug: str,
+    ext: str,
+    *,
+    require_dir: bool = True,
+) -> Optional[Path]:
+    """Résout `store_dir/reports/<slug><ext>` sous confinement strict (slug sûr, zéro symlink, dans `reports/`)."""
+    clean_slug = str(slug or "").strip()
+    if not clean_slug or not _SAFE_SLUG_RE.match(clean_slug) or ".." in clean_slug:
+        return None
+    reports_dir = store_dir / "reports"
+    if _path_safety.is_symlink_or_junction(reports_dir):
+        return None
+    if require_dir and not reports_dir.is_dir():
+        return None
+    cand = reports_dir / f"{clean_slug}{ext}"
+    if _path_safety.is_symlink_or_junction(cand) or not _path_safety.is_within_root(reports_dir, cand):
+        return None
+    return cand
+
+
 def write_session_details(store_dir: Path, slug: str, metrics: Dict[str, Any]) -> Path:
     """Persiste atomiquement `<slug>.json` et `<slug>.md` dans `<store_dir>/reports/`."""
-    reports_dir = store_dir / "reports"
-    _atomic_io.write_json_atomic(reports_dir / f"{slug}.json", metrics, indent=2, ensure_ascii=False)
-    _atomic_io.write_text_atomic(reports_dir / f"{slug}.md", render_session_detail_markdown(metrics))
-    return reports_dir
+    json_path = _resolve_confined_report_path(store_dir, slug, ".json", require_dir=False)
+    md_path = _resolve_confined_report_path(store_dir, slug, ".md", require_dir=False)
+    if json_path is None or md_path is None:
+        raise ValueError(f"Slug ou chemin de rapport invalide : {slug!r}")
+    _atomic_io.write_json_atomic(json_path, metrics, indent=2, ensure_ascii=False)
+    _atomic_io.write_text_atomic(md_path, render_session_detail_markdown(metrics))
+    return store_dir / "reports"
 
 
 def purge_session_details(store_dir: Path, rec: Dict[str, Any]) -> bool:
@@ -90,19 +118,12 @@ def purge_session_details(store_dir: Path, rec: Dict[str, Any]) -> bool:
         cid_prefix = re.sub(r"[^A-Za-z0-9._-]+", "", str(rec.get("conversation_id") or ""))[:8]
         fallback = f"session-{cid_prefix}" if cid_prefix else ""
         slug = slugify_label(raw_lbl, fallback) if (raw_lbl or fallback) else ""
-    if not slug or not _SAFE_SLUG_RE.match(slug) or ".." in slug:
-        return False
-    reports_dir = store_dir / "reports"
-    if not reports_dir.is_dir() or _path_safety.is_symlink_or_junction(reports_dir):
+    if not slug:
         return False
     removed = False
     for ext in (".json", ".md", ".html"):
-        fpath = reports_dir / f"{slug}{ext}"
-        if (
-            _path_safety.is_within_root(reports_dir, fpath)
-            and not _path_safety.is_symlink_or_junction(fpath)
-            and fpath.is_file()
-        ):
+        fpath = _resolve_confined_report_path(store_dir, slug, ext)
+        if fpath is not None and fpath.is_file():
             fpath.unlink()
             removed = True
     return removed
@@ -196,11 +217,34 @@ def resolve_sealed_update_target(
     return eff_from, eff_full, eff_label, eff_project, existing
 
 
+def _keep_active_capture_in_lock(
+    store_dir: Path, cid: str, *, label: str = "", project: str = "", session_mode: Optional[str] = None,
+) -> None:
+    """Met à jour `active_captures.json` atomiquement sans retirer `cid` (mode `keep_active=True`)."""
+    cap_path = store_dir / "active_captures.json"
+    with state_file_lock(cap_path):
+        raw = _read_json_dict(cap_path)
+        captures = raw.get("captures") if isinstance(raw.get("captures"), dict) else {}
+        cur = captures.get(cid)
+        if not isinstance(cur, dict):
+            return
+        updated_cap = dict(cur)
+        if label and not str(updated_cap.get("label") or "").strip():
+            updated_cap["label"] = label
+        if project and not str(updated_cap.get("project") or "").strip():
+            updated_cap["project"] = project
+        if session_mode:
+            updated_cap["session_mode"] = normalize_session_mode(session_mode)
+        updated_cap["updated_at"] = _now_iso_utc()
+        captures[cid] = updated_cap
+        _atomic_io.write_json_atomic(cap_path, {"schema_version": 1, "captures": captures}, indent=2, ensure_ascii=False)
+
+
 def record_session_metrics(
     metrics: Dict[str, Any], *, store_dir: Path, history_path: Path, label: str = "",
     note: str = "", summary_only: bool = False, auto_label: bool = False,
     force: bool = False, update_sealed: bool = False, self_archiving: bool = False,
-    session_mode: Optional[str] = None,
+    session_mode: Optional[str] = None, keep_active: bool = False,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Enregistre/archive une session de manière immuable sous verrou dans `history.jsonl`."""
     _ = self_archiving
@@ -263,7 +307,7 @@ def record_session_metrics(
             metrics["label"] = resolved_label
 
         ms = metrics_to_write.get("milestones")
-        if isinstance(ms, dict) and isinstance(ms.get("phases"), list):
+        if not keep_active and isinstance(ms, dict) and isinstance(ms.get("phases"), list):
             new_phases = [{**ph, "status": "done"} for ph in ms["phases"] if isinstance(ph, dict)]
             metrics_to_write["milestones"] = {
                 "mode": ms.get("mode") or "2_phases",
@@ -286,7 +330,10 @@ def record_session_metrics(
                     purge_session_details(store_dir, existing)
             write_session_details(store_dir, rec["detail_slug"], metrics_to_write)
         if cid:
-            pop_active_capture(cid, store_dir=store_dir)
+            if keep_active:
+                _keep_active_capture_in_lock(store_dir, cid, label=resolved_label, project=harmonized_proj, session_mode=eff_mode)
+            else:
+                pop_active_capture(cid, store_dir=store_dir)
             unignore_session(cid, store_dir=store_dir)
             clear_suppressed_cid(cid, store_dir=store_dir)
             if isinstance(meta_entry, dict) or eff_mode == "continuous":
@@ -307,7 +354,7 @@ def archive_conversation(
     full_conversation: bool = False, from_step: Optional[int] = None,
     project: str = "", gravity_profile: str = "", summary_only: bool = False,
     force: bool = False, update_sealed: bool = False, self_archiving: bool = False,
-    detail_slug: str = "", session_mode: Optional[str] = None,
+    detail_slug: str = "", session_mode: Optional[str] = None, keep_active: bool = False,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
     """Résout un UUID ou préfixe, collecte la session et l'enregistre avec garde-fous."""
     has_explicit_mode = session_mode is not None and (not isinstance(session_mode, str) or bool(session_mode.strip()))
@@ -397,10 +444,13 @@ def archive_conversation(
             from_step=eff_from_step, full_conversation=eff_full, transcript_path=tpath,
         )
 
-    eff_mode = explicit_mode or normalize_session_mode(
+    persisted_mode = (
         (matched_hist.get("session_mode") if matched_hist is not None else None)
         or (active_cap.get("session_mode") if isinstance(active_cap, dict) else None)
         or (load_session_meta(store_dir).get(cid) or {}).get("session_mode")
+    )
+    collect_mode = explicit_mode or (
+        "continuous" if str(persisted_mode or "").strip().lower() == "continuous" else None
     )
     metrics = collect_run_metrics(
         root_id=cid, brain_dir=brain_dir, pricing_catalog_path=catalog_path,
@@ -408,13 +458,13 @@ def archive_conversation(
         gravity_window=bool(gravity_window and not eff_full),
         full_conversation=eff_full, from_step=eff_from_step if not eff_full else None,
         project=eff_project, gravity_profile=gravity_profile,
-        store_dir=store_dir, self_archiving=self_archiving,
+        store_dir=store_dir, self_archiving=self_archiving, session_mode=collect_mode,
     )
     saved_rec, records = record_session_metrics(
         metrics, store_dir=store_dir, history_path=history_path, label=eff_label,
         note=eff_note, summary_only=summary_only, auto_label=not bool(eff_label.strip()),
         force=force, update_sealed=update_sealed, self_archiving=self_archiving,
-        session_mode=eff_mode,
+        session_mode=explicit_mode, keep_active=keep_active,
     )
     return saved_rec, records, metrics
 
@@ -436,8 +486,8 @@ def load_session_for_inspect(
             pass
 
     if slug:
-        cached_json = store_dir / "reports" / f"{slug}.json"
-        if cached_json.is_file():
+        cached_json = _resolve_confined_report_path(store_dir, slug, ".json")
+        if cached_json is not None and cached_json.is_file():
             return json.loads(cached_json.read_text(encoding="utf-8")), slug
 
     conv_dir = brain_dir / cid
@@ -496,9 +546,9 @@ def update_session_metadata(
         rec["detail_slug"] = new_slug
         records[idx] = rec
 
-        reports_dir = store_dir / "reports"
-        old_json, old_md = reports_dir / f"{old_slug}.json", reports_dir / f"{old_slug}.md"
-        if old_json.is_file():
+        old_json = _resolve_confined_report_path(store_dir, old_slug, ".json")
+        old_md = _resolve_confined_report_path(store_dir, old_slug, ".md")
+        if old_json is not None and old_json.is_file():
             try:
                 det = json.loads(old_json.read_text(encoding="utf-8"))
                 if isinstance(det, dict):
@@ -507,7 +557,8 @@ def update_session_metadata(
                     det["project"] = rec.get("project") or ""
                     if new_slug != old_slug:
                         old_json.unlink(missing_ok=True)
-                        old_md.unlink(missing_ok=True)
+                        if old_md is not None:
+                            old_md.unlink(missing_ok=True)
                     write_session_details(store_dir, new_slug, det)
             except Exception:
                 pass
